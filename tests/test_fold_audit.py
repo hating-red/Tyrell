@@ -99,7 +99,9 @@ def test_ablation_uses_same_folds_and_keeps_submission(tmp_path, monkeypatch):
 
 
 
-@pytest.mark.parametrize("test_offset, expected", [(3, 1.0), (0, None)])
+# With no duration released before the test start the prior falls back to all train labels
+# (a valid early submission beats a missing one); the median of [1, 100, 100, 100] is 100.
+@pytest.mark.parametrize("test_offset, expected", [(3, 1.0), (0, 100.0)])
 def test_fallback_uses_only_published_durations(tmp_path, monkeypatch, test_offset, expected):
     start = pd.Timestamp("2025-01-01", tz="UTC")
     time = pd.date_range(start, periods=4, freq="min")

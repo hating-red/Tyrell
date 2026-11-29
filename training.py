@@ -32,6 +32,7 @@ from sklearn.metrics import (
     mean_absolute_error,
     mean_absolute_percentage_error,
     mean_squared_error,
+    median_absolute_error,
     r2_score,
     roc_auc_score,
 )
@@ -134,6 +135,27 @@ def _rmsle(y_true, y_pred):
     return float(np.sqrt(np.mean((np.log1p(np.clip(y_pred, 0, None)) - np.log1p(y_true)) ** 2)))
 
 
+def _smape(y_true, y_pred):
+    y_true, y_pred = np.asarray(y_true, float), np.asarray(y_pred, float)
+    denom = np.abs(y_true) + np.abs(y_pred)
+    ratio = np.divide(2 * np.abs(y_pred - y_true), denom, out=np.zeros_like(denom), where=denom > 0)
+    return float(np.mean(ratio))
+
+
+def _wmape(y_true, y_pred):
+    y_true, y_pred = np.asarray(y_true, float), np.asarray(y_pred, float)
+    total = float(np.abs(y_true).sum())
+    return float(np.abs(y_pred - y_true).sum() / total) if total > 0 else float(np.abs(y_pred - y_true).mean())
+
+
+def _brier(y_true, proba):
+    return float(np.mean((proba[:, 1] - (np.asarray(y_true) == 1)) ** 2))
+
+
+# Metrics whose optimal constant is a median: trained with absolute-error objectives.
+_L1_METRICS = frozenset({"mae", "medae", "wmape", "smape"})
+
+
 @dataclass(frozen=True)
 class Metric:
     name: str
@@ -151,6 +173,9 @@ METRICS: dict[str, Metric] = {m.name: m for m in [
     Metric("r2", lambda y, p: float(r2_score(y, p)), True, False, ("regression",)),
     Metric("rmsle", _rmsle, False, False, ("regression",)),
     Metric("mape", lambda y, p: float(mean_absolute_percentage_error(y, p)), False, False, ("regression",)),
+    Metric("smape", _smape, False, False, ("regression",)),
+    Metric("wmape", _wmape, False, False, ("regression",)),
+    Metric("medae", lambda y, p: float(median_absolute_error(y, p)), False, False, ("regression",)),
     # Классификация по меткам
     Metric("macro_f1", _macro_f1, True, False, CLASSIFICATION),
     Metric("weighted_f1", _weighted_f1, True, False, CLASSIFICATION),
@@ -163,6 +188,7 @@ METRICS: dict[str, Metric] = {m.name: m for m in [
     Metric("gini", _gini, True, True, ("binary",)),
     Metric("pr_auc", _pr_auc, True, True, ("binary",)),
     Metric("logloss", _logloss, False, True, CLASSIFICATION),
+    Metric("brier", _brier, False, True, ("binary",)),
 ]}
 
 _METRIC_ALIASES = {
@@ -174,6 +200,9 @@ _METRIC_ALIASES = {
     "average_precision": "pr_auc", "prauc": "pr_auc",
     "log_loss": "logloss", "cross_entropy": "logloss", "mlogloss": "logloss",
     "matthews_corrcoef": "mcc",
+    "micro_f1": "accuracy", "f1_micro": "accuracy", "brier_score": "brier", "brier_score_loss": "brier",
+    "median_absolute_error": "medae", "symmetric_mape": "smape", "sym_mape": "smape",
+    "weighted_mape": "wmape", "wape": "wmape", "auprc": "pr_auc", "auc_pr": "pr_auc", "pr_auc_score": "pr_auc",
 }
 
 DEFAULT_METRIC = {"regression": "rmse", "binary": "roc_auc", "multiclass": "macro_f1"}
@@ -634,10 +663,11 @@ def _lgb_params(task_type, metric, n_classes, cfg):
         "num_threads": cfg["n_jobs"], "seed": cfg["seed"],
     }
     if task_type == "regression":
-        objective = cfg.get("mae_objective") or {"mae": "l1", "mape": "mape"}.get(metric.name, "regression")
+        objective = cfg.get("mae_objective") or ("l1" if metric.name in _L1_METRICS else
+                                                 {"mape": "mape"}.get(metric.name, "regression"))
         if objective == "quantile":
             params["alpha"] = .5
-        params.update(objective=objective, metric="l1" if metric.name == "mae" else "l2")
+        params.update(objective=objective, metric="l1" if metric.name in _L1_METRICS else "l2")
     elif task_type == "binary":
         monitor_ap = metric.name == "pr_auc" and cfg["es_metric"] == "auto"
         params.update(objective="binary", metric="average_precision" if monitor_ap else "binary_logloss")
@@ -693,10 +723,10 @@ def _fit_xgboost(Xtr, ytr, wtr, Xva, yva, Xte, task_type, metric, n_classes, cfg
         "nthread": cfg["n_jobs"], "seed": cfg["seed"], "verbosity": 0,
     }
     if task_type == "regression":
-        loss = cfg.get("mae_objective") or ("l1" if metric.name == "mae" else None)
+        loss = cfg.get("mae_objective") or ("l1" if metric.name in _L1_METRICS else None)
         objective = {"l1": "reg:absoluteerror", "quantile": "reg:quantileerror",
                      "huber": "reg:pseudohubererror"}.get(loss, "reg:squarederror")
-        params.update(objective=objective, eval_metric="mae" if metric.name == "mae" else "rmse")
+        params.update(objective=objective, eval_metric="mae" if metric.name in _L1_METRICS else "rmse")
         if loss == "quantile":
             params["quantile_alpha"] = .5
     elif task_type == "binary":
@@ -749,10 +779,10 @@ def _fit_catboost(Xtr, ytr, wtr, Xva, yva, Xte, task_type, metric, n_classes, cf
         "verbose": False, "allow_writing_files": False, "use_best_model": not cfg.get("final_fit", False),
     }
     if task_type == "regression":
-        loss = cfg.get("mae_objective") or ("l1" if metric.name == "mae" else None)
+        loss = cfg.get("mae_objective") or ("l1" if metric.name in _L1_METRICS else None)
         params["loss_function"] = {"l1": "MAE", "quantile": "Quantile:alpha=0.5",
                                    "huber": "Huber:delta=1.0"}.get(loss, "RMSE")
-        params["eval_metric"] = "MAE" if metric.name == "mae" else "RMSE"
+        params["eval_metric"] = "MAE" if metric.name in _L1_METRICS else "RMSE"
     elif task_type == "binary":
         params.update(loss_function="Logloss", class_names=[0, 1])
         monitor_ap = metric.name == "pr_auc" and cfg["es_metric"] == "auto" and np.unique(yva).size == 2
@@ -845,7 +875,7 @@ def _fit_hgb(Xtr, ytr, wtr, Xva, yva, Xte, task_type, metric, n_classes, cfg, de
                "random_state": cfg["seed"], "categorical_features": "from_dtype",
                "early_stopping": False, "warm_start": True}
     model = (HistGradientBoostingClassifier(**options) if classification else
-             HistGradientBoostingRegressor(**options, loss="absolute_error" if metric.name == "mae" else "squared_error"))
+             HistGradientBoostingRegressor(**options, loss="absolute_error" if metric.name in _L1_METRICS else "squared_error"))
     predict = model.predict_proba if classification else model.predict
     best = None
     # sklearn 1.5 owns a random validation split when early_stopping=True.
@@ -994,7 +1024,7 @@ def _apply_weights(proba: np.ndarray, w: np.ndarray) -> np.ndarray:
 
 
 def _cross_fit_class_weights(oof: np.ndarray, y_enc: np.ndarray, folds: list, metric: Metric,
-                             score_raw: float) -> tuple[np.ndarray, list | None, dict]:
+                             score_raw: float, causal: bool = False) -> tuple[np.ndarray, list | None, dict]:
     """Честная оценка весов классов: для каждого фолда веса подбираются на остальных.
 
     folds - только выполненные фолды. Финальные веса подбираются на всех OOF.
@@ -1004,10 +1034,19 @@ def _cross_fit_class_weights(oof: np.ndarray, y_enc: np.ndarray, folds: list, me
     for _, va_idx in folds:
         done_mask[va_idx] = True
     cross_scores = []
+    earlier = np.zeros(len(y_enc), dtype=bool)
     for _, va_idx in folds:
-        fit_mask = done_mask.copy()
-        fit_mask[va_idx] = False
-        w, _ = fit_class_weights(oof[fit_mask], y_enc[fit_mask], metric)
+        if causal:
+            # Temporal folds: weights for a window come only from earlier validation windows.
+            fit_mask = earlier.copy()
+            earlier[va_idx] = True
+        else:
+            fit_mask = done_mask.copy()
+            fit_mask[va_idx] = False
+        if fit_mask.sum() < 20 or np.unique(y_enc[fit_mask]).size < 2:
+            w = np.ones(oof.shape[1])
+        else:
+            w, _ = fit_class_weights(oof[fit_mask], y_enc[fit_mask], metric)
         cross_scores.append(metric.func(y_enc[va_idx], _apply_weights(oof[va_idx], w)))
     score_pp = float(np.mean(cross_scores))
     weights, _ = fit_class_weights(oof[done_mask], y_enc[done_mask], metric)
@@ -1302,7 +1341,7 @@ def train_and_predict(X: pd.DataFrame, y: pd.Series, X_test: pd.DataFrame, task_
     def target_features(source, evaluation, observed, y):
         return causal_target_history(source, evaluation, clock, observed, y, general_entities,
                                      window=cfg["history_window"], smoothing=cfg["history_smoothing"],
-                                     median=metric_obj.name == "mae", since_positive=cfg["history_since_positive"])
+                                     median=metric_obj.name in _L1_METRICS, since_positive=cfg["history_since_positive"])
 
     if cfg["causal_history"] and cfg["audit_required"]:
         first_fit, _, _ = _past_monitor(folds[0][0], labeled_times, y_fit, task_type, available_at)
@@ -1311,7 +1350,7 @@ def train_and_predict(X: pd.DataFrame, y: pd.Series, X_test: pd.DataFrame, task_
         def reference(source, evaluation, known, labels, *, corrupt_future=False):
             return history_reference(source, evaluation, clock, known, labels, general_entities,
                                      window=cfg["history_window"], smoothing=cfg["history_smoothing"],
-                                     median=metric_obj.name == "mae", corrupt_future=corrupt_future,
+                                     median=metric_obj.name in _L1_METRICS, corrupt_future=corrupt_future,
                                      since_positive=cfg["history_since_positive"])
 
         audit_event_kernel(target_features, Xp.iloc[first_fit][key_columns], observed, query, clock,
@@ -1429,8 +1468,10 @@ def train_and_predict(X: pd.DataFrame, y: pd.Series, X_test: pd.DataFrame, task_
         return Xtr, Xva, Xte
 
     # Переобучение на всем train идет после фолдов, под него держим долю бюджета
-    def fit_full(rounds):
+    def fit_full(rounds, seed=None):
         rcfg = cfg | {"num_boost_round": rounds, "early_stopping_rounds": rounds + 1, "final_fit": True}
+        if seed is not None:
+            rcfg["seed"] = seed
         idx = refit_idx
         if temporal and cfg["model"] == "catboost":
             idx = idx[np.argsort(labeled_times.iloc[idx].to_numpy(), kind="stable")]
@@ -1612,6 +1653,20 @@ def train_and_predict(X: pd.DataFrame, y: pd.Series, X_test: pd.DataFrame, task_
                 rounds = max(1, int(round(np.median(best_iters))))
             try:
                 pte, stopped = fit_full(rounds)
+                took = time.monotonic() - t_refit
+                if temporal and not stopped and cfg["model"] != "linear" and took < 120:
+                    # The test forecast comes from this single refit: average extra seeds while
+                    # they are cheap (validation scores are unchanged, test variance drops).
+                    extra_preds = []
+                    for k in (1, 2):
+                        if deadline - time.monotonic() < 3 * took + 5:
+                            break
+                        more, more_stopped = fit_full(rounds, seed=cfg["seed"] + 1000 * k)
+                        if more_stopped:
+                            break
+                        extra_preds.append(more)
+                    if extra_preds:
+                        pte = np.mean([pte, *extra_preds], axis=0)
                 if temporal:
                     test_pred = pte
                 elif not stopped:
@@ -1650,11 +1705,11 @@ def train_and_predict(X: pd.DataFrame, y: pd.Series, X_test: pd.DataFrame, task_
                             "range": [float(y_fit.min()), float(y_fit.max())]}
 
     # Постобработка для метрик по меткам: веса классов, честная оценка через кросс-фиттинг
-    if (not temporal and not cfg["audit_required"] and task_type in CLASSIFICATION
-            and not metric_obj.needs_proba and cfg["postprocess"]
+    if (task_type in CLASSIFICATION and not metric_obj.needs_proba and cfg["postprocess"]
             and len(done_folds) >= 2):
         weights, cross_scores, postprocess_info = _cross_fit_class_weights(
-            oof, y_fit, [folds[i] for i in done_folds], metric_obj, score_raw)
+            oof, y_fit, [folds[i] for i in done_folds], metric_obj, score_raw,
+            causal=bool(temporal or cfg["audit_required"]))
         postprocess_info["weights"] = dict(zip(
             class_order.tolist(), postprocess_info.pop("weights_raw").round(4).tolist()))
         if cross_scores is not None:
@@ -1663,7 +1718,7 @@ def train_and_predict(X: pd.DataFrame, y: pd.Series, X_test: pd.DataFrame, task_
     # Финальные предсказания
     if task_type == "regression":
         predictions = _finalize_regression(test_pred, final_y, clip, metric_obj.name)
-        if temporal and metric_obj.name == "mae" and cfg["mae_shift"] and len(done_folds) == len(folds):
+        if temporal and metric_obj.name in _L1_METRICS and cfg["mae_shift"] and len(done_folds) == len(folds):
             adjusted, shifted_scores, shifts = causal_mae_shift(oof, y_fit, folds, labeled_times, available_at,
                                                                test_cutoff, clip=clip)
             fold_info = {"greater_is_better": False, "config": {"fold_baselines": fold_baselines}}
@@ -2081,7 +2136,8 @@ _RANK_METRICS = {"pr_auc", "roc_auc", "gini"}
 _LABEL_POST_METRICS = {"f1", "macro_f1", "balanced_accuracy"}
 _FEATURE_OPTIONS = ("auto_features", "interval_features", "event_calendar", "fold_preprocess", "event_activity",
                     "causal_history", "hourly_extended", "history_since_positive", "history_smoothing",
-                    "entity_history", "target_encoding", "rare_min_freq", "categorical_ids")
+                    "entity_history", "target_encoding", "rare_min_freq", "categorical_ids", "child_agg",
+                    "llm_features")
 
 
 def select_ensemble_pool(results, oof, scores, classification, limit=16):
@@ -2116,7 +2172,8 @@ def select_ensemble_pool(results, oof, scores, classification, limit=16):
     for i in [*chosen, *unique]:
         config = results[i]["config"]
         signature = (config.get("mae_objective"), bool(config.get("log_target")), bool(config.get("sqrt_target")),
-                     bool(config.get("regularized_ap")), config.get("es_metric"),
+                     bool(config.get("regularized_ap")), config.get("es_metric"), config.get("model"),
+                     repr(sorted((config.get("params") or {}).items())),
                      tuple((key, repr(config[key])) for key in _FEATURE_OPTIONS if key in config))
         if i not in chosen and signature not in variants and len(chosen) < limit:
             chosen.append(i)
@@ -2163,7 +2220,7 @@ def _fit_stacker_matrix(values, y, metric, classification, block_ids, temporal, 
 
     n_models = len(values)
     x = values.swapaxes(0, 1).reshape(len(y), -1)
-    if metric.name == "mae":
+    if metric.name in _L1_METRICS:
         equal = np.full(n_models, 1. / n_models)
         scale = max(.01, float(np.mean(np.abs(y - np.median(y)))))
         strength = .02 * scale
@@ -2332,6 +2389,19 @@ def _quality_pair(control, candidate):
                 and wins(candidate) >= wins(control))
 
 
+def _mild_pair(control, candidate):
+    """Acceptance for parameter-free averages: better on most folds and on average (f8389df rule)."""
+    paired = compare_results(control, candidate)
+    direction = 1 if control["greater_is_better"] else -1
+
+    def wins(result):
+        baselines = result["config"].get("fold_baselines", ())
+        return sum(direction * (score - base["score"]) > 0 for score, base in zip(result["fold_scores"], baselines))
+
+    n = paired["n_folds"]
+    return bool(n > 0 and paired["n_better"] > n / 2 and paired["diff_mean"] > 0 and wins(candidate) >= wins(control))
+
+
 def _ensemble_setup(data, results, limit):
     fold_ids = np.full(len(data.y_enc), -1, dtype=int)
     for k, (_, valid) in enumerate(data.folds):
@@ -2459,7 +2529,7 @@ def select_ensemble(results, y, metric, *, limit=16, deadline=float("inf"), nonn
     else:
         spaces = ("prob", "logit") if classification else ("prob",)
     candidates = [("equal_blend", spaces[0]), *(("caruana", space) for space in spaces)]
-    if classification or metric in ("mae", "rmse", "rmsle"):
+    if classification or metric in ("mae", "rmse", "rmsle", *_L1_METRICS):
         candidates.insert(1, ("l2_stacker", "logit" if classification else "prob"))
     diagnostics = []
     for kind, space in candidates:
@@ -2467,7 +2537,7 @@ def select_ensemble(results, y, metric, *, limit=16, deadline=float("inf"), nonn
             candidate, fitted = _crossfit_ensemble(data, results, setup, kind, space, deadline, nonnegative)
         except TimeoutError:
             break
-        accept = _quality_pair(reference, candidate)
+        accept = (_mild_pair if kind == "equal_blend" else _quality_pair)(reference, candidate)
         diagnostics.append({"strategy": kind, "space": space, "scores": candidate["fold_scores"], "accepted": accept})
         if accept and _is_better(candidate["score"], best["score"], greater):
             best, plan = candidate, fitted
@@ -2676,7 +2746,7 @@ def tune_lightgbm(X, y, X_test, task_type, metric, config, time_budget):
 
 def auto_train(X: pd.DataFrame, y: pd.Series, X_test: pd.DataFrame, task_type: str, metric: str,
                time_budget: float, config: dict | None = None, use_catboost: bool = False,
-               max_seeds: int = _AUTO_MAX_SEEDS) -> dict:
+               max_seeds: int = _AUTO_MAX_SEEDS, lead_model: str | None = None) -> dict:
     """Рецепт: LightGBM и XGBoost, затем их сиды, пока укладываемся, затем взвешенный бленд.
 
     Все модели на одних и тех же фолдах. Перед каждой моделью оцениваем ее время по прошлому
@@ -2748,8 +2818,6 @@ def auto_train(X: pd.DataFrame, y: pd.Series, X_test: pd.DataFrame, task_type: s
 
     def blend(previous: dict | None) -> dict | None:
         strongest = max(members.values(), key=lambda result: result["score"] if result["greater_is_better"] else -result["score"])
-        if base.get("audit_required"):
-            return dict(strongest)
         if previous is None or _is_better(strongest["score"], previous["score"], strongest["greater_is_better"]):
             previous = dict(strongest)
         if len(members) < 2:
@@ -2775,8 +2843,13 @@ def auto_train(X: pd.DataFrame, y: pd.Series, X_test: pd.DataFrame, task_type: s
     use_xgb = backend_available("xgboost")
     use_cat = backend_available("catboost")
 
-    # Шаг 1: два бустинга с дефолтами, LightGBM первым как самый быстрый
-    if use_lgb:
+    # Шаг 1: два бустинга с дефолтами. Первым идет бэкенд, лучший на baseline этой задачи
+    # (по умолчанию LightGBM как самый быстрый).
+    if lead_model == "catboost" and use_cat:
+        run("catboost", {"model": "catboost"}, budget=0.4 * (remaining() - reserve()), force=True)
+        if use_lgb:
+            run("lgb", {"model": "lightgbm"})
+    elif use_lgb:
         run("lgb", {"model": "lightgbm"}, budget=0.4 * (remaining() - reserve()), force=True)
     elif use_cat:
         run("catboost", {"model": "catboost"}, force=True)

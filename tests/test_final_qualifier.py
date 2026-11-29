@@ -119,9 +119,9 @@ def test_llm_retries_without_thinking_parameter(tmp_path, monkeypatch):
 
     def create(**parameters):
         calls.append(parameters)
-        if "extra_body" in parameters:
+        if "reasoning_effort" in parameters:
             response = httpx.Response(400, request=httpx.Request("POST", "http://example.invalid"))
-            raise openai.BadRequestError("unsupported chat_template_kwargs", response=response, body=None)
+            raise openai.BadRequestError("unsupported reasoning_effort", response=response, body=None)
         message = SimpleNamespace(content=json.dumps({"model": "lightgbm"}))
         return SimpleNamespace(choices=[SimpleNamespace(message=message)])
 
@@ -152,8 +152,11 @@ def test_llm_retries_without_thinking_parameter(tmp_path, monkeypatch):
         stop.set()
         broker.join(timeout=3)
     assert len(calls) == 2 and all(call["max_tokens"] == 400 for call in calls)
-    assert calls[0]["extra_body"] == {"chat_template_kwargs": {"enable_thinking": False}}
-    assert "extra_body" not in calls[1]
+    # The platform gateway disables Qwen thinking through reasoning_effort; a server that rejects it
+    # gets one compatibility retry with the chat-template switch instead.
+    assert calls[0]["reasoning_effort"] == "none" and "extra_body" not in calls[0]
+    assert calls[1]["extra_body"] == {"chat_template_kwargs": {"enable_thinking": False}}
+    assert "reasoning_effort" not in calls[1]
 
 
 def test_platform_deadline_and_worker_environment(tmp_path, monkeypatch):

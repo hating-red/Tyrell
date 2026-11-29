@@ -13,6 +13,7 @@
 """
 
 import os
+import re
 import sys
 import tempfile
 from publication import prepare_publication
@@ -108,7 +109,7 @@ def target_filler(y, metric, n_classes=0):
     y = y[np.isfinite(y)]
     if not len(y):
         raise ValueError("No eligible training labels to repair a prediction")
-    if metric in ("mae", "mape"):
+    if metric in ("mae", "mape", "medae", "wmape", "smape"):
         return float(np.median(y)), "median"
     return float(np.mean(y)), "mean"
 
@@ -203,6 +204,54 @@ def _find_id_column(columns: list[str], test_ids: pd.Series) -> str:
     return lowered.get("id", columns[0])
 
 
+def _canonical_key(value):
+    """Canonical text of an identifier or class name: trims spaces and '12.0' -> '12'."""
+    text = str(value).strip()
+    try:
+        number = float(text)
+    except ValueError:
+        return text.lower()
+    if np.isfinite(number) and number == int(number) and abs(number) < 2 ** 53:
+        return str(int(number))
+    return repr(number)
+
+
+_CLASS_AFFIXES = ("probability", "proba", "prob", "class", "label", "target", "pred", "score", "p")
+
+
+def class_column_map(class_order, answer_cols):
+    """Map template probability columns to classes ({column: class position or None}).
+
+    Every training class must match exactly one column; template columns for classes never seen
+    in training map to None (probability 0). Returns None when the names are ambiguous."""
+    names = [str(c) for c in class_order]
+    if sorted(names) == sorted(answer_cols):
+        return {column: names.index(column) for column in answer_cols}
+    if set(names) <= set(answer_cols) and len(set(answer_cols)) == len(answer_cols):
+        return {column: (names.index(column) if column in names else None) for column in answer_cols}
+    canonical = {}
+    for i, name in enumerate(names):
+        canonical.setdefault(_canonical_key(name), []).append(i)
+    mapping = {}
+    for column in answer_cols:
+        candidates = [column]
+        stripped = column.strip()
+        for affix in _CLASS_AFFIXES:
+            for pattern in (rf"^{affix}[\s_:\-.]*(.+)$", rf"^(.+?)[\s_:\-.]*{affix}$"):
+                match = re.match(pattern, stripped, re.I)
+                if match:
+                    candidates.append(match.group(1))
+        found = {i for candidate in candidates for i in canonical.get(_canonical_key(candidate), [])
+                 if len(canonical.get(_canonical_key(candidate), [])) == 1}
+        if len(found) > 1:
+            return None
+        mapping[column] = found.pop() if found else None
+    matched = [i for i in mapping.values() if i is not None]
+    if len(matched) != len(set(matched)) or set(matched) != set(range(len(names))):
+        return None
+    return mapping
+
+
 def make_submission(predictions, test_ids: pd.Series, sample_path: str | Path, output_path: str | Path,
                     allowed_labels: set | None = None, probabilities: bool = False,
                     class_order: list | None = None, *, publication_state=None, score=None,
@@ -233,6 +282,14 @@ def make_submission(predictions, test_ids: pd.Series, sample_path: str | Path, o
         if ids.isna().any() or ids.str.strip().eq("").any() or ids.duplicated().any():
             return ["Пустые или повторяющиеся ID в test или шаблоне"]
     positions = pd.Index(keys).get_indexer(expected_ids)
+    if len(keys) == len(expected_ids) and (positions < 0).any():
+        # Same IDs written differently (e.g. 12 vs 12.0, padding spaces) after the PostgreSQL export.
+        norm_keys = keys.map(_canonical_key)
+        norm_expected = expected_ids.map(_canonical_key)
+        if not norm_keys.duplicated().any() and not norm_expected.duplicated().any():
+            positions = pd.Index(norm_keys).get_indexer(norm_expected)
+            if not (positions < 0).any():
+                print("[submission] ID сопоставлены после нормализации записи", flush=True)
     if len(keys) != len(expected_ids) or (positions < 0).any():
         return ["Состав ID в test и шаблоне различается"]
     answer_cols = [c for c in columns if c != id_col]
@@ -273,21 +330,27 @@ def make_submission(predictions, test_ids: pd.Series, sample_path: str | Path, o
             answer_table = predictions[answer_cols].reset_index(drop=True)
         else:
             values = np.asarray(predictions)
-            if values.ndim != 2 or values.shape[1] != len(answer_cols):
+            expected = len(class_order) if class_order is not None else len(answer_cols)
+            if values.ndim != 2 or values.shape[1] != expected:
                 return [f"шаблон ждёт {len(answer_cols)} столбцов вероятностей, а пришло форма {values.shape}"]
-            names = [str(c) for c in class_order] if class_order is not None else answer_cols
-            if sorted(names) != sorted(answer_cols):
+            if class_order is None:
+                mapping = {column: i for i, column in enumerate(answer_cols)}
+            else:
+                mapping = class_column_map(class_order, answer_cols)
+            if mapping is None:
+                names = [str(c) for c in class_order]
                 return [f"class_order {names[:5]} не совпадает с классами шаблона {answer_cols[:5]}"]
-            answer_table = pd.DataFrame(values, columns=names)[answer_cols]
+            answer_table = pd.DataFrame({column: (values[:, mapping[column]] if mapping[column] is not None
+                                                  else np.zeros(len(values))) for column in answer_cols})
         if not probabilities:
             return ["Ожидался один столбец меток класса"]
         if not all(map(_is_real_number, answer_table.dtypes)):
             return ["В столбцах вероятностей ожидались числа"]
         if filler is not None and class_order is not None:
-            by_class = dict(zip(map(str, class_order), filler))
-            if not set(answer_cols) <= by_class.keys():
+            mapping = class_column_map(class_order, answer_cols)
+            if mapping is None:
                 return ["Столбцы prior не совпадают с классами шаблона"]
-            filler = [by_class[c] for c in answer_cols]
+            filler = [filler[mapping[c]] if mapping[c] is not None else 0. for c in answer_cols]
         try:
             answer_table, fixes = _repair_class_probabilities(answer_table, filler)
         except ValueError as exc:

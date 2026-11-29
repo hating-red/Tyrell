@@ -1,6 +1,7 @@
 import csv
 import math
 import re
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -323,58 +324,93 @@ def data_warnings(train, test, features, target=None):
     return warnings
 
 
-# Шаблоны метрик в тексте task.md. Порядок важен: частные случаи раньше общих
+# Шаблоны метрик в тексте task.md. Выбирается самое раннее упоминание; при равной позиции -
+# самое длинное совпадение (так "AUC-PR" побеждает "AUC", "macro F1" - "F1").
+_AVG = r"(?:[\s_-]*averaged?)?[\s_-]*"
 METRIC_PATTERNS = [
-    ("macro_f1", r"macro[\s_-]*f1|f1[\s_-]*macro|average\s*=\s*[\"']macro"),
-    ("weighted_f1", r"weighted[\s_-]*f1|f1[\s_-]*weighted"),
-    ("rmsle", r"\brmsle\b|root mean squared log"),
-    ("rmse", r"\brmse\b|root mean squared error"),
-    ("mse", r"\bmse\b|mean squared error"),
-    ("mae", r"\bmae\b|mean absolute error"),
-    ("mape", r"\bmape\b"),
-    ("r2", r"\br2\b|r²|r\^2"),
-    ("pr_auc", r"pr[\s_-]*auc|average[\s_-]*precision|\bap\b"),
+    ("macro_f1", r"macro" + _AVG + r"f[\s_-]?1|f[\s_-]?1[\s_-]*\(?macro|average\s*=\s*[\"']macro|макро" + _AVG + r"f[\s_-]?1|f1[\s_-]*макро"),
+    ("weighted_f1", r"weighted" + _AVG + r"f[\s_-]?1|f[\s_-]?1[\s_-]*\(?weighted|average\s*=\s*[\"']weighted|взвешенн\w*\s+f[\s_-]?1"),
+    ("accuracy", r"micro" + _AVG + r"f[\s_-]?1|f[\s_-]?1[\s_-]*\(?micro|average\s*=\s*[\"']micro"),
+    ("rmsle", r"\brmsle\b|root[\s_-]*mean[\s_-]*squared[\s_-]*log(?:arithmic)?[\s_-]*error|корн\w*\s+из\s+средн\w*\s+квадрат\w*\s+логарифм"),
+    ("rmse", r"\brmse\b|root[\s_-]*mean[\s_-]*squared[\s_-]*error|корн\w*\s+из\s+средн\w*\s+квадрат|среднеквадратическ\w*\s+(?:ошибк|отклонени)|среднеквадратичн\w*\s+(?:ошибк|отклонени)"),
+    ("mse", r"\bmse\b|(?<!root )mean[\s_-]*squared[\s_-]*error|средн\w*\s+квадрат\w*\s+ошибк"),
+    ("smape", r"\bsmape\b|symmetric[\s_-]*mean[\s_-]*absolute[\s_-]*percentage|симметричн\w*\s+средн\w*\s+абсолютн\w*\s+процентн"),
+    ("wmape", r"\bwmape\b|\bwape\b|weighted[\s_-]*mean[\s_-]*absolute[\s_-]*percentage|взвешенн\w*\s+средн\w*\s+абсолютн\w*\s+процентн"),
+    ("mape", r"\bmape\b|mean[\s_-]*absolute[\s_-]*percentage[\s_-]*error|средн\w*\s+абсолютн\w*\s+процентн"),
+    ("medae", r"\bmedae\b|median[\s_-]*absolute[\s_-]*error|медианн\w*\s+абсолютн\w*\s+ошибк"),
+    ("mae", r"\bmae\b|mean[\s_-]*absolute[\s_-]*error|средн\w*\s+абсолютн\w*\s+(?:ошибк|отклонени)"),
+    ("r2", r"\br2\b|r²|r\^2|\br[\s_-]*squared\b|коэффициент\w*\s+детерминаци"),
+    ("pr_auc", r"pr[\s_-]*auc|auc[\s_-]*pr\b|\bauprc\b|average[\s_-]*precision|\bap\b|precision[\s_-]*recall[\s_-]*(?:auc|curve)|площад\w*\s+под\s+pr"),
     ("gini", r"\bgini\b|джини"),
-    ("roc_auc", r"roc[\s_-]*auc|\bauc\b"),
-    ("logloss", r"log[\s_-]*loss|cross[\s_-]*entropy"),
-    ("balanced_accuracy", r"balanced[\s_-]*accuracy"),
-    ("mcc", r"\bmcc\b|matthews"),
-    ("f1", r"\bf1\b"),
-    ("accuracy", r"\baccuracy\b|доля верных"),
+    ("roc_auc", r"roc[\s_-]*auc|auc[\s_-]*roc|\bauroc\b|\bauc\b|площад\w*\s+под\s+roc|roc[\s_-]*крив"),
+    ("brier", r"\bbrier\b|брайер"),
+    ("logloss", r"log[\s_-]*loss|cross[\s_-]*entropy|логарифмическ\w*\s+(?:функци\w*\s+)?потер|\bлоглосс|кросс[\s_-]*энтропи|перекрестн\w*\s+энтропи"),
+    ("balanced_accuracy", r"balanced[\s_-]*accuracy|сбалансированн\w*\s+(?:точност|доля)"),
+    ("mcc", r"\bmcc\b|matthews|мэттьюс"),
+    ("f1", r"\bf[\s_-]?1\b|f1[\s_-]*(?:score|мер)|f[\s_-]*мер"),
+    ("accuracy", r"\baccuracy\b|доля\s+(?:верн|правильн)\w*|точност\w*\s+классификац"),
 ]
-PROBA_METRICS = {"roc_auc", "gini", "pr_auc", "logloss"}
-REGRESSION_METRICS = {"rmse", "rmsle", "mse", "mae", "mape", "r2"}
+PROBA_METRICS = {"roc_auc", "gini", "pr_auc", "logloss", "brier"}
+REGRESSION_METRICS = {"rmse", "rmsle", "mse", "mae", "mape", "r2", "smape", "wmape", "medae"}
+_METRIC_LINE = re.compile(r"метрик|metric|evaluat|scored by|scoring|оценива|критери", re.I)
+
+
+def _earliest_metric(text):
+    best = None
+    for order, (name, pattern) in enumerate(METRIC_PATTERNS):
+        for match in re.finditer(pattern, text):
+            key = (match.start(), -(match.end() - match.start()), order)
+            if best is None or key < best[0]:
+                best = (key, name)
+            break
+    return best[1] if best else None
 
 
 def detect_metric(task_text):
-    """Основная метрика по тексту: сначала строки со словами «основная метрика» или «оценки»."""
-    import re
-
-    lowered = task_text.lower()
-    focus = [line for line in lowered.splitlines()
-             if "метрик" in line and ("основн" in line or "оценк" in line)]
-    for text in ("\n".join(focus), lowered):
-        for name, pattern in METRIC_PATTERNS:
-            if re.search(pattern, text):
-                return name
-    return None
+    """Основная метрика: сначала строки «основная метрика ...», затем строки со словом метрика/metric,
+    затем весь текст. В каждой области берется самое раннее упоминание."""
+    lowered = (task_text or "").lower().replace("ё", "е").replace("**", "").replace(chr(96), "")
+    lines = lowered.splitlines()
+    primary = [line for line in lines if _METRIC_LINE.search(line) and re.search(r"основн|primary|main|target metric", line)]
+    focus = [line for line in lines if _METRIC_LINE.search(line)]
+    for block in (primary, focus):
+        for line in block:
+            found = _earliest_metric(line)
+            if found:
+                return found
+    return _earliest_metric(lowered)
 
 
 def positive_class_spec(text, y, task_type):
+    """Positive class from an explicit declaration; never raises (falls back to {0,1} -> 1)."""
     if task_type != "binary":
         return {}
+    labels = pd.Series(y).dropna()
     declared = re.findall(
-        r"""(?:\bpositive (?:class|label)|положительный класс)\s*[:=]\s*(?:`([^`]+)`|"([^"]+)"|'([^']+)'|([^\s,;.]+))""",
-        text.replace("**", ""), re.I)
-    names = {next(value for value in match if value) for match in declared}
-    labels = y.dropna()
+        r"""(?:\bpositive (?:class|label)|положительн\w* класс\w*)\s*(?:[:=—-]|is|это)?\s*(?:`([^`]+)`|"([^"]+)"|'([^']+)'|([^\s,;.]+))""",
+        (text or "").replace("**", ""), re.I)
+    names = set()
+    for match in declared:
+        value = next((item for item in match if item), "").strip()
+        value = re.split(r"\s*(?:==|=)\s*", value)[-1].strip(" `'\"")
+        if value:
+            names.add(value.lower())
+
+    def same(value, name):
+        if str(value).strip().lower() == name:
+            return True
+        try:
+            return float(value) == float(name)
+        except (TypeError, ValueError):
+            return False
+
     if names:
-        matches = [value for value in labels.unique() if str(value) in names or (
-            not isinstance(value, str) and value in (0, 1) and str(int(value)) in names)]
-        if len(names) != 1 or len(matches) != 1:
-            raise ValueError("Positive class declaration is ambiguous or absent from the training labels")
-        value = matches[0]
-        return {"positive_class": value.item() if isinstance(value, np.generic) else value}
+        matches = [value for value in labels.unique() if any(same(value, name) for name in names)]
+        if len(matches) == 1:
+            value = matches[0]
+            return {"positive_class": value.item() if isinstance(value, np.generic) else value}
+        print(f"Warning: POSITIVE_CLASS declaration {sorted(names)} ignored: matches {len(matches)} labels",
+              file=sys.stderr, flush=True)
     if len(labels) and labels.isin([0, 1]).all():
         return {"positive_class": 1}
     return {}
@@ -418,6 +454,13 @@ def guess_task_spec(task_dir, task_text=""):
     confident = confident and metric is not None
     if metric is not None:
         is_regression = metric in REGRESSION_METRICS
+        numeric = pd.api.types.is_numeric_dtype(y)
+        if is_regression and not numeric:
+            # A regression metric cannot score text labels: the text match was wrong.
+            is_regression, confident = False, False
+        elif (not is_regression and numeric and y.nunique() > 50
+              and not (y.round() == y).all()):
+            is_regression, confident = True, False
     else:
         is_integer = pd.api.types.is_numeric_dtype(y) and (y.round() == y).all()
         is_regression = pd.api.types.is_numeric_dtype(y) and not (is_integer and y.nunique() <= 20)
@@ -430,6 +473,8 @@ def guess_task_spec(task_dir, task_text=""):
         metric = {"regression": "rmse", "binary": "roc_auc", "multiclass": "macro_f1"}[task_type]
     if metric in ("f1", "gini", "pr_auc") and task_type == "multiclass":
         metric = "macro_f1"
+    if metric == "brier" and task_type == "multiclass":
+        metric = "logloss"
     spec = {
         "target_column": target,
         "id_columns": [identifier],
@@ -484,8 +529,8 @@ _START_NAMES = {"hour_start", "hour_start_time", "hour_start_ts", "hour_start_at
 _END_NAMES = {"hour_end", "hour_end_time", "hour_end_ts", "hour_end_at", "interval_end",
               "interval_end_time", "period_end", "bucket_end"}
 _EVENT_CHUNK_ROWS = 20_000
-_AUX_ROW_LIMIT = 1_000_000
-_AUX_MEMORY_LIMIT = 192 * 1024**2
+_AUX_ROW_LIMIT = 8_000_000
+_AUX_MEMORY_LIMIT = 1024**3
 
 
 _GENERIC_HOUR_COLUMNS = {"timestamp", "datetime", "hour", "hour_ts", "hour_timestamp", "ts", "hourly_timestamp"}
@@ -1274,7 +1319,7 @@ def _read_lookup(conn, table, cols, deadline, *, hourly=False):
         order = " ORDER BY " + ", ".join(map(_identifier, fields_in_order))
     query = f"SELECT {fields} FROM {_relation(table)}{order} LIMIT {_AUX_ROW_LIMIT + 1}"
     # Hourly district series contain over 500k rows per source. Load one at a time.
-    memory_limit = 1024**3 if hourly else _AUX_MEMORY_LIMIT
+    memory_limit = 4 * 1024**3 if hourly else _AUX_MEMORY_LIMIT
     _set_timeout(conn, deadline)
     chunks, n_rows, n_bytes = [], 0, 0
     with conn.cursor(name="tyrell_auxiliary") as cursor:
@@ -1316,6 +1361,7 @@ def enrich_postgres(conn, tables, train, test, id_column, target_column, task_te
     passes = [(table, False) for table in tables.values()]
     parents = []
     earliest = {}
+    applied = set()
     for table, indirect in passes:
         if deadline is not None and time.monotonic() >= deadline:
             if table not in (train, test):
@@ -1426,6 +1472,7 @@ def enrich_postgres(conn, tables, train, test, id_column, target_column, task_te
                     original.replace(train_path)
                     raise
             detail.update(status="applied", output_columns=payload, **splits)
+            applied.add((table.schema, table.name))
             if not interval and not indirect and not event_col:
                 parents.append((table, values))
             rule = (f", {hour_col}: start+1h < {event_col}" if mode == "start" else
@@ -1459,3 +1506,364 @@ def enrich_postgres(conn, tables, train, test, id_column, target_column, task_te
             log(f"JOIN {table.schema}.{table.name} пропущен ({type(exc).__name__})")
         if on_audit is not None:
             on_audit(detail)
+    if deadline is None or time.monotonic() < deadline:
+        try:
+            aggregate_children(conn, tables, train, test, id_column, target_column, task_text, output_dir,
+                               deadline, log, applied)
+        except Exception as exc:
+            log(f"JOIN_AGG failed ({type(exc).__name__})")
+
+
+# ---------------------------------------------------------------------------
+# One-to-many child tables (transactions, events, visits ...): leak-free aggregates
+# ---------------------------------------------------------------------------
+AGG_TAG = "__agg_"
+_AGG_MAX_ROWS = 30_000_000
+_AGG_MAX_BYTES = 6 * 1024**3
+_AGG_MAX_NUMERIC = 8
+_AGG_MAX_CATEGORICAL = 4
+_AGG_TOP_LEVELS = 5
+_AGG_MAX_FEATURES = 60
+_AGG_WINDOWS = (("7d", 7), ("30d", 30))
+_AGG_BLOCKED = re.compile(r"(?:^|_)(?:future|next|label|target|prediction|predicted|submission|leak)(?:_|$)", re.I)
+_NUMERIC_TYPES = ("smallint", "integer", "bigint", "numeric", "real", "double precision", "decimal", "boolean")
+
+
+def _agg_name(table, column, stat):
+    return f"{table.name}{AGG_TAG}{column}_{stat}" if column else f"{table.name}{AGG_TAG}{stat}"
+
+
+def _agg_read(conn, sql, output_dir, deadline):
+    """COPY a query into a scratch CSV (fast, bounded memory) and load it as text."""
+    import os
+    import tempfile
+    import time
+
+    handle, path = tempfile.mkstemp(suffix=".csv", dir=output_dir)
+    os.close(handle)
+    try:
+        with conn.transaction():
+            if deadline is not None:
+                left = max(1, int(1000 * min(600, deadline - time.monotonic())))
+                conn.execute("SELECT pg_catalog.set_config('statement_timeout', %s, true)", (str(left),))
+            with conn.cursor() as cursor, open(path, "wb") as stream:
+                with cursor.copy(f"COPY ({sql}) TO STDOUT WITH CSV HEADER") as copy:
+                    for block in copy:
+                        stream.write(block)
+                        if deadline is not None and time.monotonic() >= deadline:
+                            raise TimeoutError("истёк бюджет JOIN")
+        return pd.read_csv(path, dtype=str, keep_default_na=False, na_values=[""])
+    finally:
+        Path(path).unlink(missing_ok=True)
+
+
+def _child_candidates(tables, train, test, identifier, target, applied):
+    common = set(train.columns) & set(test.columns)
+    out = []
+    for table in tables.values():
+        name = table.name.lower()
+        if (table in (train, test) or (table.schema, table.name) in applied or "submission" in name
+                or name == "data_dictionary" or re.search(r"(?:^|_)(?:labels?|targets?|outcomes?)(?:_|$)", name)):
+            continue
+        keys = []
+        for fk in table.foreign_keys:
+            if (len(fk.columns) == 1 and len(fk.target_columns) == 1
+                    and tuple(fk.target) in ((train.schema, train.name), (test.schema, test.name))
+                    and fk.target_columns[0] in common):
+                keys.append((fk.target_columns[0], fk.columns[0]))
+        if not keys:
+            keys = [(c, c) for c in table.columns if c in common and c != target and
+                    (c == identifier or c.lower().endswith(("_id", "_key", "_code", "_uid", "_ref")) or c in table.primary_key)]
+        if keys:
+            out.append((table, keys))
+    return out
+
+
+def _child_plan(conn, table, keys, train_keys, target, deadline):
+    """Pick the key with the best coverage of train entities; require several rows per key."""
+    import time
+
+    best = None
+    for left, right in keys:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("истёк бюджет JOIN")
+        rel = f'"{table.schema}"."{table.name}"'
+        col = '"' + right.replace('"', '""') + '"'
+        with conn.transaction():
+            conn.execute("SELECT pg_catalog.set_config('statement_timeout', '120000', true)")
+            rows, distinct = conn.execute(f"SELECT count(*), count(DISTINCT {col}) FROM {rel}").fetchone()
+            if not rows or not distinct or rows < 1.05 * distinct or rows > _AGG_MAX_ROWS:
+                continue
+            values = {str(v[0]).strip() for v in conn.execute(f"SELECT DISTINCT {col}::text FROM {rel} LIMIT 2000000")}
+        known = train_keys[left]
+        coverage = float(known.isin(values).mean()) if len(known) else 0.
+        if coverage >= 0.3 and (best is None or coverage > best[0]):
+            best = (coverage, left, right, rows)
+    return best
+
+
+def _child_columns(table, right, target):
+    temporal = [c for c in table.columns if c != right and (
+        "timestamp" in table.column_types.get(c, "") or table.column_types.get(c) == "date")]
+    numeric, categorical = [], []
+    for c in table.columns:
+        low = c.lower()
+        dtype = table.column_types.get(c, "").lower()
+        if c in (right, target) or c in temporal or _AGG_BLOCKED.search(low):
+            continue
+        if low == "id" or low.endswith(("_id", "_key", "_code", "_uid", "_ref", "_name")):
+            continue
+        if dtype in _NUMERIC_TYPES:
+            numeric.append(c)
+        elif dtype in ("text", "character varying", "character", "varchar"):
+            categorical.append(c)
+    return temporal, numeric, categorical
+
+
+def _static_aggregates(table, child, right, numeric, categorical, avail):
+    frame = pd.DataFrame(index=pd.Index(child[right].unique(), name=right))
+    group = child.groupby(right, sort=False)
+    frame[_agg_name(table, None, "count")] = group.size()
+    for c in numeric:
+        stats = group[c].agg(["mean", "std", "min", "max", "sum"])
+        for stat in stats:
+            frame[_agg_name(table, c, stat)] = stats[stat]
+    if avail is not None:
+        ordered = child.assign(__t=avail).sort_values("__t", kind="mergesort")
+        last = ordered.groupby(right, sort=False)
+        horizon = avail.max()
+        frame[_agg_name(table, None, "days_since_last")] = (horizon - last["__t"].max()).dt.total_seconds() / 86400
+        frame[_agg_name(table, None, "days_span")] = (last["__t"].max() - last["__t"].min()).dt.total_seconds() / 86400
+        for c in numeric[:3]:
+            frame[_agg_name(table, c, "last")] = last[c].last()
+        for label, days in _AGG_WINDOWS:
+            recent = ordered[ordered["__t"] > horizon - pd.Timedelta(days=days)]
+            frame[_agg_name(table, None, f"count_{label}")] = recent.groupby(right).size()
+    for c, levels in categorical:
+        for level in levels:
+            frame[_agg_name(table, c, f"share_{_safe_level(level)}")] = (child[c] == level).groupby(child[right]).mean()
+    count = _agg_name(table, None, "count")
+    return frame, count
+
+
+def _safe_level(level):
+    return re.sub(r"\W+", "_", str(level)).strip("_")[:24] or "blank"
+
+
+def _causal_aggregates(table, child, right, numeric, categorical, events, left, event_col):
+    """Statistics of child rows with availability strictly before each event (merge_asof)."""
+    import numpy as np
+
+    child = child.sort_values(["__t"], kind="mergesort").reset_index(drop=True)
+    group = child.groupby(right, sort=False)
+    cum = pd.DataFrame({right: child[right], "__t": child["__t"]})
+    cum["__n"] = group.cumcount() + 1
+    for c in numeric:
+        filled = child[c].fillna(0.)
+        cum[f"__s_{c}"] = filled.groupby(child[right]).cumsum()
+        cum[f"__q_{c}"] = (filled ** 2).groupby(child[right]).cumsum()
+        cum[f"__k_{c}"] = child[c].notna().astype(np.int64).groupby(child[right]).cumsum()
+        cum[f"__max_{c}"] = child[c].groupby(child[right]).cummax().groupby(child[right]).ffill()
+        cum[f"__min_{c}"] = child[c].groupby(child[right]).cummin().groupby(child[right]).ffill()
+        cum[f"__last_{c}"] = child[c]
+    for c, levels in categorical:
+        for level in levels:
+            cum[f"__c_{c}_{_safe_level(level)}"] = (child[c] == level).astype(np.int64).groupby(child[right]).cumsum()
+    first = group["__t"].min()
+
+    query = pd.DataFrame({"__key": events[left].astype("string").str.strip(), "__event": events[event_col],
+                          "__pos": np.arange(len(events))})
+    valid = query["__key"].notna() & query["__event"].notna()
+    work = query[valid].sort_values("__event", kind="mergesort")
+    cum_sorted = cum.rename(columns={right: "__key"}).sort_values("__t", kind="mergesort")
+    cum_sorted["__key"] = cum_sorted["__key"].astype("string")
+    now = pd.merge_asof(work, cum_sorted, left_on="__event", right_on="__t", by="__key",
+                        direction="backward", allow_exact_matches=False)
+    out = pd.DataFrame(index=now.index)
+    n = now["__n"].fillna(0.)
+    out[_agg_name(table, None, "count")] = n
+    for c in numeric:
+        k = now[f"__k_{c}"].fillna(0.)
+        mean = now[f"__s_{c}"] / k.where(k > 0)
+        out[_agg_name(table, c, "mean")] = mean
+        out[_agg_name(table, c, "std")] = np.sqrt(np.clip(now[f"__q_{c}"] / k.where(k > 1) - mean ** 2, 0, None))
+        out[_agg_name(table, c, "sum")] = now[f"__s_{c}"].fillna(0.)
+        out[_agg_name(table, c, "min")] = now[f"__min_{c}"]
+        out[_agg_name(table, c, "max")] = now[f"__max_{c}"]
+        out[_agg_name(table, c, "last")] = now[f"__last_{c}"]
+    for c, levels in categorical:
+        for level in levels:
+            out[_agg_name(table, c, f"share_{_safe_level(level)}")] = now[f"__c_{c}_{_safe_level(level)}"] / n.where(n > 0)
+    out[_agg_name(table, None, "days_since_last")] = (now["__event"] - now["__t"]).dt.total_seconds() / 86400
+    out[_agg_name(table, None, "days_since_first")] = (
+        now["__event"] - now["__key"].map(first).astype("datetime64[ns]")).dt.total_seconds() / 86400
+    out.loc[n == 0, _agg_name(table, None, "days_since_first")] = np.nan
+    for label, days in _AGG_WINDOWS:
+        shifted = work.assign(__event=work["__event"] - pd.Timedelta(days=days))
+        before = pd.merge_asof(shifted, cum_sorted[["__key", "__t", "__n", *[f"__s_{c}" for c in numeric[:3]]]],
+                               left_on="__event", right_on="__t", by="__key", direction="backward",
+                               allow_exact_matches=True)
+        window_n = n - before["__n"].fillna(0.).to_numpy()
+        out[_agg_name(table, None, f"count_{label}")] = window_n
+        for c in numeric[:3]:
+            window_sum = now[f"__s_{c}"].fillna(0.) - before[f"__s_{c}"].fillna(0.).to_numpy()
+            out[_agg_name(table, c, f"mean_{label}")] = window_sum / window_n.where(window_n > 0)
+    result = pd.DataFrame(np.nan, index=np.arange(len(events)), columns=out.columns, dtype="float64")
+    result.iloc[now["__pos"].to_numpy()] = out.to_numpy(dtype="float64")
+    return result
+
+
+def _verify_causal(table, child, right, numeric, events, left, event_col, features, limit=200):
+    """Brute-force replay on sampled events: only rows available strictly before the event count."""
+    import numpy as np
+
+    count_col = _agg_name(table, None, "count")
+    positions = np.flatnonzero(features[count_col].to_numpy() > 0)
+    if not len(positions):
+        return
+    rng = np.random.default_rng(7)
+    chosen = rng.choice(positions, min(limit, len(positions)), replace=False)
+    keyed = child.groupby(right)
+    for pos in chosen:
+        key = str(events[left].iloc[pos]).strip()
+        moment = events[event_col].iloc[pos]
+        rows = keyed.get_group(key) if key in keyed.groups else child.iloc[:0]
+        past = rows[rows["__t"] < moment]
+        if len(past) != int(features[count_col].iloc[pos]):
+            raise ValueError(f"replay mismatch in {table.name}: count")
+        if numeric:
+            c = numeric[0]
+            expected = past[c].mean()
+            got = features[_agg_name(table, c, "mean")].iloc[pos]
+            if not (pd.isna(expected) and pd.isna(got)) and not np.isclose(expected, got, rtol=1e-6, atol=1e-9):
+                raise ValueError(f"replay mismatch in {table.name}: mean")
+
+
+def aggregate_children(conn, tables, train, test, identifier, target, task_text, output_dir, deadline=None,
+                       log=print, applied=frozenset()):
+    """Add per-entity aggregates of one-to-many tables to train.csv/test.csv (prefix <table>__agg_)."""
+    import os
+    import shutil
+    import tempfile
+    import time
+    import numpy as np
+
+    output_dir = Path(output_dir)
+    candidates = _child_candidates(tables, train, test, identifier, target, applied)
+    if not candidates:
+        return []
+    common = set(train.columns) & set(test.columns)
+    typed_clocks = [c for c in common if "timestamp" in train.column_types.get(c, "")
+                    and "timestamp" in test.column_types.get(c, "")]
+    event_col = _task_clock(task_text) or _named_event_clock(common) or (typed_clocks[0] if len(typed_clocks) == 1 else None)
+    if event_col is not None and event_col not in common:
+        event_col = None
+    added = []
+    for table, keys in candidates:
+        try:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("истёк бюджет JOIN")
+            lefts = sorted({left for left, _ in keys} | ({event_col} if event_col else set()))
+            frames = {name: pd.read_csv(output_dir / name, usecols=lefts, dtype=str, keep_default_na=False,
+                                        na_values=[""], encoding="utf-8-sig") for name in ("train.csv", "test.csv")}
+            train_keys = {left: frames["train.csv"][left].astype("string").str.strip() for left, _ in keys}
+            plan = _child_plan(conn, table, keys, train_keys, target, deadline)
+            if plan is None:
+                continue
+            coverage, left, right, rows = plan
+            temporal, numeric, categorical = _child_columns(table, right, target)
+            if rows * (2 + len(temporal) + len(numeric) + len(categorical)) * 16 > _AGG_MAX_BYTES:
+                raise ValueError("дочерняя таблица превышает бюджет памяти")
+            q = lambda c: '"' + c.replace('"', '""') + '"'
+            rel = f"{q(table.schema)}.{q(table.name)}"
+            key_filter = " UNION ".join(f"SELECT {q(left)}::text FROM {q(t.schema)}.{q(t.name)}"
+                                         for t in ([train] if train is test else [train, test]))
+            cols = [right, *temporal, *numeric, *categorical]
+            sql = (f"SELECT {', '.join(q(c) + ('::text' if c == right else '') for c in cols)} FROM {rel} "
+                   f"WHERE {q(right)}::text IN ({key_filter})")
+            child = _agg_read(conn, sql, output_dir, deadline)
+            child[right] = child[right].astype("string").str.strip()
+            child = child[child[right].notna()]
+            for c in numeric:
+                values = child[c].replace({"t": "1", "f": "0", "true": "1", "false": "0"})
+                child[c] = pd.to_numeric(values, errors="coerce").astype("float64")
+            numeric = [c for c in numeric if child[c].notna().mean() > 0.05 and child[c].nunique() > 1]
+            numeric = sorted(numeric, key=lambda c: -child[c].notna().mean())[:_AGG_MAX_NUMERIC]
+            cats = []
+            for c in categorical:
+                levels = child[c].value_counts()
+                if 2 <= len(levels) <= 30:
+                    cats.append((c, levels.index[:_AGG_TOP_LEVELS].tolist()))
+            cats = cats[:_AGG_MAX_CATEGORICAL]
+            avail = None
+            if temporal:
+                parsed = pd.concat([to_utc_naive(child[c]) for c in temporal], axis=1)
+                # Conservative availability: a row is known once its latest timestamp has passed.
+                avail = parsed.max(axis=1)
+                if avail.notna().mean() < 0.5:
+                    avail = None
+            if avail is not None and event_col:
+                child = child.assign(__t=avail)[avail.notna()]
+                per_split = {}
+                for name, events in frames.items():
+                    events = events.assign(**{event_col: to_utc_naive(events[event_col])})
+                    feats = _causal_aggregates(table, child, right, numeric, cats, events, left, event_col)
+                    _verify_causal(table, child, right, numeric, events, left, event_col, feats)
+                    per_split[name] = feats
+                mode = f"causal: {right} rows with max({', '.join(temporal)}) < {event_col}"
+            else:
+                agg, _ = _static_aggregates(table, child, right, numeric, cats, avail)
+                per_split = {}
+                for name, events in frames.items():
+                    keyed = events[left].astype("string").str.strip()
+                    feats = agg.reindex(keyed.to_numpy()).reset_index(drop=True)
+                    count = _agg_name(table, None, "count")
+                    feats[count] = feats[count].fillna(0.)
+                    per_split[name] = feats
+                mode = "static: all rows per entity" + (" (no event clock)" if temporal else "")
+            names = list(per_split["train.csv"].columns)
+            if len(names) > _AGG_MAX_FEATURES:
+                keep = [_agg_name(table, None, "count")] + [n for n in names if n != _agg_name(table, None, "count")]
+                names = keep[:_AGG_MAX_FEATURES]
+            existing = set(pd.read_csv(output_dir / "train.csv", nrows=0).columns)
+            names = [n for n in names if n not in existing]
+            if not names:
+                continue
+            with tempfile.TemporaryDirectory(dir=output_dir) as staging:
+                for name in ("train.csv", "test.csv"):
+                    feats = per_split[name][names].astype("float32")
+                    dest = Path(staging) / name
+                    start = 0
+                    with pd.read_csv(output_dir / name, dtype=str, keep_default_na=False,
+                                     encoding="utf-8-sig", chunksize=_EVENT_CHUNK_ROWS) as chunks:
+                        for i, events in enumerate(chunks):
+                            if deadline is not None and time.monotonic() >= deadline:
+                                raise TimeoutError("истёк бюджет JOIN")
+                            part = feats.iloc[start:start + len(events)].set_index(events.index)
+                            start += len(events)
+                            joined = pd.concat([events, part], axis=1)
+                            joined.to_csv(dest, index=False, mode="a", header=(i == 0), encoding="utf-8",
+                                          float_format="%.6g")
+                    if start != len(feats):
+                        raise ValueError("изменились строки событий")
+                train_path = output_dir / "train.csv"
+                original = Path(staging) / "original-train.csv"
+                try:
+                    os.link(train_path, original)
+                except OSError:
+                    shutil.copyfile(train_path, original)
+                (Path(staging) / "train.csv").replace(train_path)
+                try:
+                    (Path(staging) / "test.csv").replace(output_dir / "test.csv")
+                except BaseException:
+                    original.replace(train_path)
+                    raise
+            added.extend(names)
+            matched = float((per_split["test.csv"][_agg_name(table, None, "count")] > 0).mean())
+            log(f"JOIN_AGG {table.schema}.{table.name}: {left} -> {right} ({mode}), rows={rows}, "
+                f"train_key_coverage={coverage:.3f}, test_rows_with_history={matched:.3f}, features={len(names)}")
+        except (ValueError, TimeoutError) as exc:
+            log(f"JOIN_AGG {table.schema}.{table.name} skipped reason={exc}")
+        except Exception as exc:
+            log(f"JOIN_AGG {table.schema}.{table.name} пропущен ({type(exc).__name__}: {str(exc)[:120]})")
+    return added

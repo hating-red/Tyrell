@@ -124,8 +124,7 @@ def test_rate_limit_still_produces_a_valid_submission(tmp_path, monkeypatch, tra
     assert "LLM status=disabled reason=rate_or_token_limit" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("content", ["broken", '{"model":"INVALID"}', '{"model":"hgb","extra":1}',
-                                      'prefix {"model":"lightgbm"}'])
+@pytest.mark.parametrize("content", ["broken", '{"model":"INVALID"}', '{"model":"hgb","extra":1}'])
 def test_invalid_json_or_schema_falls_back_without_retry(transport, content):
     calls, items = transport
     items.append(_response(content))
@@ -139,13 +138,20 @@ def test_invalid_analyst_output_uses_the_deterministic_spec(monkeypatch, tmp_pat
     import data_tools
 
     calls, items = transport
-    items.append(_response("invalid"))
+    items.extend([_response("invalid"), _response("invalid")])
     guess = {"target_column": "response", "id_columns": ["id"], "task_type": "regression", "metric": "mae"}
     monkeypatch.setattr(data_tools, "guess_task_spec", lambda *args: (guess, False))
     monkeypatch.setattr(data_tools, "inspect_data", lambda *_: {
         "possible_targets": ["response"], "possible_id_columns": ["id"], "sample_columns": ["id", "response"]})
     assert resolve_task(tmp_path, "task", ResearchModel(), time.monotonic() + 20) == guess
-    assert len(calls) == 1 and calls[0]["max_tokens"] == 800
+    # Two bounded analyst attempts, then the deterministic guess.
+    assert len(calls) == 2 and all(call["max_tokens"] == 800 for call in calls)
+
+
+def test_prefixed_json_answer_is_parsed(transport):
+    calls, items = transport
+    items.append(_response('Here is the experiment: {"model":"lightgbm"}'))
+    assert _call(ResearchModel()) == {"model": "lightgbm"}
 
 
 def test_bounded_context_whitelists_metadata_and_drops_raw_rows():

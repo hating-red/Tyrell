@@ -18,7 +18,7 @@ limit_openmp()
 import numpy as np
 import pandas as pd
 
-from data_tools import (INTERVAL_FEATURE_SUFFIXES, REFERENCE_DATE_SUFFIX, detect_split, load_data,
+from data_tools import (AGG_TAG, INTERVAL_FEATURE_SUFFIXES, REFERENCE_DATE_SUFFIX, detect_split, load_data,
                         parse_event_datetime, label_available_at)
 from publication import MODEL_SUCCESS, TRAINED_FALLBACK, SCHEMA_FALLBACK, csv_digest, prepare_publication, receipt_directory
 from submission import make_submission, target_filler, validate_submission
@@ -61,6 +61,64 @@ def apply_feature_code(feature_code, X_train, X_test):
     return result.iloc[:len(X_train)].reset_index(drop=True), result.iloc[len(X_train):].reset_index(drop=True)
 
 
+LLM_FEATURE_PREFIX = "llm__"
+
+
+def apply_llm_features(X_train, X_test, specs):
+    """Row-local features proposed by the LLM feature engineer: each output depends only on the
+    same row, so temporal folds and the test set stay leak-free. Invalid specs are skipped."""
+    added = {}
+    frames = (X_train, X_test)
+    for spec in specs or ():
+        if not isinstance(spec, (list, tuple)) or len(spec) < 2:
+            continue
+        op, a = str(spec[0]), str(spec[1])
+        b = str(spec[2]) if len(spec) > 2 and spec[2] else ""
+        if a not in X_train or a not in X_test or (b and (b not in X_train or b not in X_test)):
+            continue
+        name = (f"{LLM_FEATURE_PREFIX}{op}__{a}" + (f"__{b}" if b else ""))[:150]
+        if name in X_train or name in added:
+            continue
+        outputs = []
+        for frame in frames:
+            left = frame[a]
+            right = frame[b] if b else None
+            if op in ("ratio", "diff", "sum", "product", "log1p"):
+                x = pd.to_numeric(left, errors="coerce").astype("float64")
+                if op == "log1p":
+                    values = np.sign(x) * np.log1p(np.abs(x))
+                else:
+                    if right is None:
+                        break
+                    y = pd.to_numeric(right, errors="coerce").astype("float64")
+                    if op == "ratio":
+                        values = x / y.where(y.abs() > 1e-12)
+                    elif op == "diff":
+                        values = x - y
+                    elif op == "sum":
+                        values = x + y
+                    else:
+                        values = x * y
+                outputs.append(values.replace([np.inf, -np.inf], np.nan))
+            elif op == "eq" and right is not None:
+                same = left.astype("string").str.strip().str.lower() == right.astype("string").str.strip().str.lower()
+                outputs.append(same.astype("float64").where(left.notna() & right.notna()))
+            elif op == "concat" and right is not None:
+                outputs.append((left.astype("string").fillna("NA") + "|" + right.astype("string").fillna("NA")).astype(object))
+            else:
+                break
+        if len(outputs) != 2:
+            continue
+        if outputs[0].nunique(dropna=True) <= 1:
+            continue
+        added[name] = outputs
+    if not added:
+        return X_train, X_test, []
+    X_train = pd.concat([X_train, pd.DataFrame({k: v[0] for k, v in added.items()}, index=X_train.index)], axis=1)
+    X_test = pd.concat([X_test, pd.DataFrame({k: v[1] for k, v in added.items()}, index=X_test.index)], axis=1)
+    return X_train, X_test, list(added)
+
+
 def prepare_features(task_dir, task_spec, config, *, data=None, feature_code=None):
     """Prepare identical inputs for outer training and hyperparameter selection."""
     if data is None:
@@ -92,12 +150,18 @@ def prepare_features(task_dir, task_spec, config, *, data=None, feature_code=Non
         raise LeakAuditError("temporal configuration uses an uncertified legacy feature group")
     hourly_extended = bool(cfg.pop("hourly_extended", False))
     interval_features = bool(cfg.pop("interval_features", False))
+    child_agg = bool(cfg.pop("child_agg", False))
+    llm_features = cfg.pop("llm_features", None)
     dropped = [name for name in X_train if
+               (not child_agg and AGG_TAG in name) or
                (audited and not hourly_extended and name.endswith(_HOURLY_SUFFIXES)) or
                (not interval_features and name.endswith(INTERVAL_FEATURE_SUFFIXES)) or
                (name in reference_dates and not (temporal and cfg.get("fold_preprocess")))]
     if dropped:
         X_train, X_test = X_train.drop(columns=dropped), X_test.drop(columns=dropped)
+    if llm_features:
+        X_train, X_test, names = apply_llm_features(X_train, X_test, llm_features)
+        print(f"LLM_FEATURES applied={len(names)} of {len(llm_features)}", file=sys.stderr, flush=True)
     auto_features = bool(cfg.pop("auto_features", False))
     if auto_features and temporal:
         from features import add_auto_features
@@ -156,6 +220,8 @@ def run_experiment(task_dir, task_spec, config=None, time_budget=300, recipe="si
     auto_features = bool(config.get("auto_features"))
     hourly_extended = bool(config.get("hourly_extended"))
     interval_features = bool(config.get("interval_features"))
+    child_agg = bool(config.get("child_agg"))
+    llm_features = config.get("llm_features")
     try:
         X_train, X_test, cfg = prepare_features(task_dir, task_spec, config, data=data, feature_code=feature_code)
     except LeakAuditError as exc:
@@ -195,6 +261,7 @@ def run_experiment(task_dir, task_spec, config=None, time_budget=300, recipe="si
         cfg.setdefault("refit_full", True)
 
     max_seeds = int(cfg.pop("max_seeds", None) or 3)
+    lead_model = cfg.pop("lead_model", None)
     cfg["params"] = dict(cfg.get("params") or {})
     for key in ("num_threads", "nthread", "thread_count", "n_jobs"):
         if key in cfg["params"]:
@@ -203,7 +270,7 @@ def run_experiment(task_dir, task_spec, config=None, time_budget=300, recipe="si
         result = auto_train(
             X_train, y_train, X_test, task_type, metric, time_budget,
             config={k: cfg[k] for k in AUTO_KEYS if k in cfg} | fixed,
-            max_seeds=max_seeds, use_catboost=True,
+            max_seeds=max_seeds, use_catboost=True, lead_model=lead_model,
         )
     else:
         result = train_and_predict(
@@ -214,13 +281,15 @@ def run_experiment(task_dir, task_spec, config=None, time_budget=300, recipe="si
         "auto_features": auto_features, "target_encoding": target_encoding or False, "te_keys": te_specs,
         "split": split, "members": result.get("members"),
         "config": {k: v for k, v in cfg.items() if k != "features"} | {
-            "auto_features": auto_features, "hourly_extended": hourly_extended, "interval_features": interval_features},
+            "auto_features": auto_features, "hourly_extended": hourly_extended, "interval_features": interval_features,
+            "child_agg": child_agg} | ({"llm_features": llm_features} if llm_features else {}),
     }
     if config.get("features") is not None:
         report["config"]["features"] = config["features"]
     report["feature_candidates"] = result.get("feature_candidates", {}) | {
         "hourly_extended": any(name.endswith(_HOURLY_SUFFIXES) for name in data["X_train"]),
         "interval_features": any(name.endswith(INTERVAL_FEATURE_SUFFIXES) for name in data["X_train"]),
+        "child_agg": any(AGG_TAG in name for name in data["X_train"]),
     }
     if "auto_stop" in result:
         report["auto_stop"] = result["auto_stop"]
@@ -265,6 +334,22 @@ def _passes_quality_gate(control, candidate, compare_results):
                    for score, base in zip(report["fold_scores"], report.get("fold_baselines", [])))
 
     return (paired["n_better"] > folds / 2 and paired["diff_mean"] > paired["diff_std"] / math.sqrt(folds)
+            and baseline_wins(candidate) >= baseline_wins(control))
+
+
+def _passes_ensemble_gate(control, candidate, compare_results):
+    """Ensembles are cross-fitted averages of validated members: accept a gain on most folds."""
+    if control.get("fold_signature") != candidate.get("fold_signature"):
+        return False
+    paired = compare_results(control, candidate)
+    folds = len(paired["diffs"])
+    direction = 1 if candidate["greater_is_better"] else -1
+
+    def baseline_wins(report):
+        return sum(direction * (score - base["score"]) > 0
+                   for score, base in zip(report["fold_scores"], report.get("fold_baselines", [])))
+
+    return (folds > 0 and paired["n_better"] > folds / 2 and paired["diff_mean"] > 0
             and baseline_wins(candidate) >= baseline_wins(control))
 
 
@@ -330,7 +415,10 @@ def _record(task_dir, task_spec, data, history, result, report):
             )
         candidate = {"fold_signature": signature, "fold_scores": result["fold_scores"],
                      "greater_is_better": greater, "fold_baselines": baselines}
-        if task_spec.get("audit_required") or report.get("recipe") == "ensemble":
+        if report.get("recipe") == "ensemble":
+            better = complete and (not previous["complete"] or
+                                   _passes_ensemble_gate(previous, candidate, compare_results))
+        elif task_spec.get("audit_required"):
             better = complete and (not previous["complete"] or
                                    _passes_quality_gate(previous, candidate, compare_results))
         else:
@@ -487,6 +575,13 @@ def _nonnegative(spec):
     return bool(spec.get("nonnegative"))
 
 
+def _same_number(a, b):
+    try:
+        return float(a) == float(b)
+    except (TypeError, ValueError):
+        return False
+
+
 def _write_submission(output_path, task_spec, data, result):
     """Сабмит по формату sample_submission: метки, вероятность одного класса или всех классов."""
     task_type = task_spec["task_type"]
@@ -508,13 +603,17 @@ def _write_submission(output_path, task_spec, data, result):
         if answer_count == 1:
             classes = result["class_order"]
             if len(classes) != 2:
-                raise ValueError("Одной колонки вероятностей недостаточно для нескольких классов.")
-            positive = task_spec.get("positive_class", classes[1])
-            if positive not in classes:
-                raise ValueError("positive_class отсутствует среди меток обучения.")
-            predictions = predictions[:, classes.index(positive)]
-            if filler is not None:
-                filler = filler[classes.index(positive)]
+                # One answer column cannot hold a class distribution: submit the predicted labels.
+                print("Warning: SUBMISSION multiclass with one answer column, writing labels", file=sys.stderr, flush=True)
+                predictions, probabilities = result["predictions"], False
+            else:
+                positive = task_spec.get("positive_class", classes[1])
+                if positive not in classes:
+                    matches = [c for c in classes if str(c) == str(positive) or _same_number(c, positive)]
+                    positive = matches[0] if len(matches) == 1 else classes[1]
+                predictions = predictions[:, classes.index(positive)]
+                if filler is not None:
+                    filler = filler[classes.index(positive)]
     labels = set(result["class_order"]) if not regression and not probabilities else None
     if labels is not None and filler is not None:
         filler = result["class_order"][int(np.argmax(filler))]
@@ -851,16 +950,22 @@ def _fallback_labels(data, task_spec, *, profile=False):
         split = detect_split(data["X_train"], data["X_test"], time_column=task_spec.get("time_column"),
                              group_column=task_spec.get("group_column"))
         if task_spec.get("label_delay_unit") and (not split or split["type"] != "time"):
-            raise ValueError("A duration target needs an event clock for the early submission")
-        if (split or {}).get("type") == "time":
+            # Without an event clock the delay cannot be applied; the prior uses all train labels.
+            print("Warning: FALLBACK label delay ignored: no event clock", file=sys.stderr, flush=True)
+        elif (split or {}).get("type") == "time":
             from training import _time_values
             col = split["column"]
             train_time = _time_values(data["X_train"].loc[y.index, col])
             test_time = _time_values(data["X_test"][col])
             unit = task_spec.get("label_delay_unit")
             available = label_available_at(train_time, y, unit) if unit else train_time
-            y = y[available < test_time.min()] if test_time.notna().all() else y.iloc[:0]
-            if profile:
+            eligible = y[available < test_time.min()] if test_time.notna().any() else y
+            if eligible.empty:
+                print("Warning: FALLBACK no label released before test start, using all labels",
+                      file=sys.stderr, flush=True)
+            else:
+                y = eligible
+            if profile and test_time.notna().any() and not eligible.empty:
                 past = _time_values(data["X_train"][col]).lt(test_time.min())
                 raw = raw.loc[past & (raw.isna() | raw.index.isin(y.index))]
     if profile:
@@ -900,11 +1005,14 @@ def write_fallback(task_dir, task_spec):
                 predictions = np.full(n, value, dtype=float)
             else:
                 answers = [c for c in sample.columns if c != data["id_column"]]
-                by_label = {str(label): share for label, share in shares.items()}
-                if not set(by_label).issubset(answers):
+                from submission import class_column_map
+                mapping = class_column_map(class_order, answers)
+                if mapping is None:
                     return ["Training classes are absent from the probability template"]
-                predictions = pd.DataFrame({col: np.full(n, by_label.get(col, 0.0)) for col in answers})
-                value = [float(by_label.get(col, 0.0)) for col in answers]
+                share_list = shares.tolist()
+                value = [float(share_list[mapping[col]]) if mapping[col] is not None else 0. for col in answers]
+                predictions = pd.DataFrame({col: np.full(n, v) for col, v in zip(answers, value)})
+                class_order = list(answers)
             labels = None
             reason = "class_prior"
         else:

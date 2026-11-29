@@ -6,11 +6,13 @@ import training
 from test_final_agent import CASES, assert_format, write_fixture
 
 
+# CatBoost leads; after a successful safety model the remaining families are each tried once
+# on the same folds (they fail here), and no backend is ever trained twice.
 @pytest.mark.parametrize(("completed_on", "expected"), [
-    ("lightgbm", ["lightgbm"]),
-    ("catboost", ["lightgbm", "catboost"]),
-    ("xgboost", ["lightgbm", "catboost", "xgboost"]),
-    (None, ["lightgbm", "catboost", "xgboost"]),
+    ("catboost", ["catboost", "lightgbm", "xgboost"]),
+    ("lightgbm", ["catboost", "lightgbm", "xgboost"]),
+    ("xgboost", ["catboost", "lightgbm", "xgboost"]),
+    (None, ["catboost", "lightgbm", "xgboost"]),
 ])
 def test_only_an_unsuccessful_safety_model_tries_the_next_backend(tmp_path, monkeypatch, completed_on, expected):
     task, sample = write_fixture(tmp_path, CASES[0])

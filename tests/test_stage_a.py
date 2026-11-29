@@ -218,7 +218,10 @@ def test_bounded_queue_reserve_and_checkpoint(monkeypatch, tmp_path, models, sto
     assert result["reason"] == stop and tunes == models
     assert result["completed"] == len(fits)
     assert bool(checkpoints) and checkpoints[0] == 900.
+    # After the structured queue stops, spare time adds diverse ensemble members (other
+    # capacities and seeds); they are counted and never pass the refit reserve.
     if stop == "stagnation":
-        assert len(fits) == 8
+        assert result["diverse_members"] > 0 and len(fits) == 8 + result["diverse_members"]
     else:
-        assert len({f["seed"] for f in fits if "seed" in f}) == 4
+        seeds = {f["seed"] for f in fits if "seed" in f}
+        assert {101, 263, 419, 587} <= seeds and seeds - {101, 263, 419, 587} <= {701, 809, 907}
