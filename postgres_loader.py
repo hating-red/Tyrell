@@ -1,12 +1,13 @@
-﻿"""Read one repeatable, read-only PostgreSQL snapshot into the CSV pipeline."""
+"""Read one repeatable, read-only PostgreSQL snapshot into the CSV pipeline."""
 
 import csv
 import math
 import os
 import re
 import shutil
+import tempfile
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -44,15 +45,18 @@ def _relation(table):
     return _identifier(table.schema) + "." + _identifier(table.name)
 
 
+_STATEMENT_SECONDS = 600
+
+
 def _remaining(deadline):
-    left = 120 if deadline is None else deadline - time.monotonic()
+    left = _STATEMENT_SECONDS if deadline is None else deadline - time.monotonic()
     if left <= 0:
         raise TimeoutError("Истёк бюджет загрузки PostgreSQL.")
     return left
 
 
 def _set_timeout(conn, deadline):
-    milliseconds = max(1, int(1000 * min(120, _remaining(deadline))))
+    milliseconds = max(1, int(1000 * min(_STATEMENT_SECONDS, _remaining(deadline))))
     conn.execute("SELECT pg_catalog.set_config('statement_timeout', %s, true)", (str(milliseconds),))
 
 
@@ -65,7 +69,7 @@ def _catalog(conn):
         JOIN pg_catalog.pg_class AS r ON r.relnamespace = n.oid AND r.relname = c.table_name
         WHERE c.table_schema NOT IN ('pg_catalog', 'information_schema')
           AND c.table_schema !~ '^pg_(temp|toast)' AND NOT r.relispartition
-          AND r.relkind IN ('r', 'p', 'v')
+          AND r.relkind IN ('r', 'p', 'v', 'm', 'f')
         ORDER BY c.table_schema, c.table_name, c.ordinal_position
     """)
     tables = {}
@@ -382,17 +386,97 @@ def _choose_pair(tables, sample, sample_columns, text, ordinals=()):
     return best[0]
 
 
+_SPLIT_COLUMNS = ("split", "dataset", "data_split", "subset", "part", "sample", "set", "is_test", "is_train", "fold_type")
+_TEST_WORDS = ("test", "inference", "scoring", "holdout", "predict", "private", "public", "unlabeled", "unlabelled")
+
+
+def _sql_text(value):
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _choose_single(conn, tables, sample, columns, text, ordinals, deadline, expected_rows=None):
+    """One table with both parts: test rows have an empty target or a split marker.
+
+    Returns (table, id_col, target, train_where, test_where) or None."""
+    answers = [c for c in columns if c not in ordinals]
+    found = []
+    for table in tables.values():
+        if table is sample or table.name.lower() in {"sample_submission", "submission_sample",
+                                                     "submission_template", "data_dictionary"}:
+            continue
+        present = [c for c in answers if c in table.columns]
+        if len(present) < 2:
+            continue
+        rel = _relation(table)
+        for id_col in present:
+            for target in present:
+                if target == id_col:
+                    continue
+                t = _identifier(target)
+                _set_timeout(conn, deadline)
+                nulls, known = conn.execute(
+                    f"SELECT count(*) FILTER (WHERE {t} IS NULL), count(*) FILTER (WHERE {t} IS NOT NULL) FROM {rel}"
+                ).fetchone()
+                options = []
+                if nulls and known:
+                    options.append((f"{t} IS NOT NULL", f"{t} IS NULL", nulls))
+                for split in [c for c in table.columns if c.lower() in _SPLIT_COLUMNS and c not in (id_col, target)]:
+                    q = _identifier(split)
+                    _set_timeout(conn, deadline)
+                    values = [row[0] for row in conn.execute(f"SELECT DISTINCT {q} FROM {rel} LIMIT 12").fetchall()]
+                    if len(values) > 10:
+                        continue
+                    lower = {str(v): str(v).strip().lower() for v in values}
+                    if split.lower() in ("is_test", "is_train"):
+                        positive = [v for v in values if lower[str(v)] in ("1", "true", "t", "yes", "y")]
+                        if len(positive) != 1:
+                            continue
+                        marked = f"{q}::text = {_sql_text(positive[0] if not isinstance(positive[0], bool) else 'true')}"
+                        test_where = marked if split.lower() == "is_test" else f"NOT ({marked})"
+                        train_where = (f"NOT ({marked})" if split.lower() == "is_test" else marked) + f" AND {t} IS NOT NULL"
+                    else:
+                        test_values = [v for v in values if any(w in lower[str(v)] for w in _TEST_WORDS)]
+                        if not test_values:
+                            continue
+                        quoted = ", ".join(_sql_text(v) for v in test_values)
+                        test_where = f"{q}::text IN ({quoted})"
+                        train_where = f"NOT ({q}::text IN ({quoted})) AND {t} IS NOT NULL"
+                    _set_timeout(conn, deadline)
+                    count = conn.execute(f"SELECT count(*) FROM {rel} WHERE {test_where}").fetchone()[0]
+                    if count:
+                        options.append((train_where, test_where, count))
+                for train_where, test_where, count in options:
+                    score = (expected_rows is not None and count == expected_rows,
+                             id_col == columns[0], _word(text, table.name), "IS NULL" in test_where)
+                    found.append((score, (table, id_col, target, train_where, test_where)))
+    if not found:
+        return None
+    best = max(score for score, _ in found)
+    winners = [value for score, value in found if score == best]
+    return winners[0] if len(winners) == 1 else None
+
+
 def _fetch_size(rows, bytes_read):
     """Choose a bounded batch using observed row width on this export."""
     return max(1, min(32768, (4 * 1024**2 * rows) // max(bytes_read, 1)))
 
 
+@contextmanager
+def _staged_template(path):
+    with tempfile.TemporaryDirectory(prefix=".template-", dir=path.parent) as folder:
+        staged = Path(folder) / path.name
+        yield staged
+        os.replace(staged, path)
+
+
 def _export(conn, table, columns, path, deadline, *, order=None, descending=False, check_order=False,
-            memory_budget=_FRAME_BUDGET, id_column=None, progress=None, template_columns=()):
+            memory_budget=_FRAME_BUDGET, id_column=None, progress=None, template_columns=(), where=None):
     fields = list(columns)
     if order and order not in fields:
         fields.append(order)
     sql = "SELECT " + ", ".join(map(_identifier, fields)) + " FROM " + _relation(table)
+    if where:
+        sql += " WHERE " + where
     if order:
         sql += " ORDER BY " + _identifier(order) + (" DESC" if descending else " ASC")
     previous = object()
@@ -412,8 +496,9 @@ def _export(conn, table, columns, path, deadline, *, order=None, descending=Fals
     # For an absent sample, emit placeholders alongside this same test cursor. A second
     # scan, even in a repeatable snapshot, need not return rows in the same order.
     sample_path = path.with_name("sample_submission.csv")
-    sample_context = sample_path.open("x", newline="", encoding="utf-8") if template_columns else nullcontext()
-    with (sample_context as sample_stream, conn.cursor(name="tyrell_export") as cursor,
+    sample_context = _staged_template(sample_path) if template_columns else nullcontext()
+    with (sample_context as staged, staged.open("x", newline="", encoding="utf-8") if staged else nullcontext() as sample_stream,
+           conn.cursor(name="tyrell_export") as cursor,
           path.open("x", newline="", encoding="utf-8") as stream):
         if sample_stream is not None:
             sample_writer = csv.writer(sample_stream)
@@ -488,12 +573,25 @@ def pg_error_reason(error):
     return f"{reason} (SQLSTATE {state or 'unavailable'})"
 
 
-def prepare_postgres(task_path, output_dir, *, deadline=None, log=print, on_core_ready=None, on_stats=None):
+def _connect(psycopg, deadline, log=print, attempts=4):
+    """libpq reads PG* from the environment; retry transient connection failures briefly."""
+    for attempt in range(attempts):
+        try:
+            return psycopg.connect(connect_timeout=20)
+        except psycopg.OperationalError as exc:
+            reason = pg_error_reason(exc)
+            last = attempt == attempts - 1 or "password" in reason or (
+                deadline is not None and deadline - time.monotonic() < 60)
+            log(f"PostgreSQL: подключение не удалось ({reason}), попытка {attempt + 1}/{attempts}")
+            if last:
+                raise
+            time.sleep(5 * (attempt + 1))
+
+
+def prepare_postgres(task_path, output_dir, *, deadline=None, log=print, on_core_ready=None, on_stats=None, replay=None):
     """Export once per run into a new scratch folder. Preserve source files and credentials."""
     import psycopg
 
-    if not all(os.environ.get(name) for name in PG_CONNECTION_ENV):
-        raise ValueError("Для PostgreSQL нужны PGHOST, PGPORT, PGUSER и PGDATABASE.")
     from data_tools import enrich_postgres
 
     task_path, output_dir = Path(task_path), Path(output_dir)
@@ -530,7 +628,7 @@ def prepare_postgres(task_path, output_dir, *, deadline=None, log=print, on_core
 
     try:
         # libpq reads its connection credentials from the operator's PG* environment.
-        with psycopg.connect(connect_timeout=max(1, min(10, math.ceil(_remaining(deadline))))) as conn:
+        with _connect(psycopg, deadline, log) as conn:
             conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             _set_timeout(conn, deadline)
             tables = _catalog(conn)
@@ -552,11 +650,27 @@ def prepare_postgres(task_path, output_dir, *, deadline=None, log=print, on_core
                     log(f"Шаблон из {_relation(sample)}, порядок по {_identifier(order)} {'DESC' if desc else 'ASC'}.")
             if len(columns) < 2 or any(not c for c in columns) or len(set(columns)) != len(columns):
                 raise ValueError("Некорректные имена колонок шаблона submission.")
-            train, test, id_col, target = _choose_pair(tables, sample, columns, text, ordinals)
+            train_where = test_where = None
+            try:
+                train, test, id_col, target = _choose_pair(tables, sample, columns, text, ordinals)
+            except ValueError as exc:
+                from data_tools import REGRESSION_METRICS, detect_metric
+                if detect_metric(text) in REGRESSION_METRICS and len(set(columns) - set(ordinals)) > 2:
+                    raise ValueError("Неподдерживаемый формат: мультитаргетная регрессия") from exc
+                expected = None
+                if local:
+                    with local.open(encoding="utf-8-sig", newline="") as file:
+                        expected = sum(1 for _ in csv.reader(file)) - 1
+                single = _choose_single(conn, tables, sample, columns, text, ordinals, deadline, expected)
+                if single is None:
+                    raise
+                train, id_col, target, train_where, test_where = single
+                test = train
+                log(f"PostgreSQL: одна таблица {_relation(train)}, train WHERE {train_where}, test WHERE {test_where}.")
             columns = [c for c in columns if c == id_col or c not in ordinals]
             if len(columns) < 2:
                 raise ValueError("Отсутствует столбец ответа в шаблоне.")
-            if target in test.columns:
+            if target in test.columns and test_where is None:
                 _set_timeout(conn, deadline)
                 sql = f"SELECT 1 FROM {_relation(test)} WHERE {_identifier(target)} IS NOT NULL LIMIT 1"
                 if conn.execute(sql).fetchone() is not None:
@@ -567,11 +681,15 @@ def prepare_postgres(task_path, output_dir, *, deadline=None, log=print, on_core
                 shutil.copyfile(local, output_dir / "sample_submission.csv")
                 available -= local.stat().st_size
             elif sample is not None:
-                available -= _export(conn, sample, columns, output_dir / "sample_submission.csv", deadline,
-                                     order=order, descending=desc, check_order=True, id_column=id_col,
-                                     progress=export_progress)
+                with _staged_template(output_dir / "sample_submission.csv") as staged:
+                    available -= _export(conn, sample, columns, staged, deadline, order=order, descending=desc,
+                                         check_order=True, id_column=id_col, progress=export_progress)
             train_cols = [c for c in train.columns if c in test.columns or c == target]
             test_cols = [c for c in test.columns if c != target and (c in train_cols or c == id_col)]
+            if test_where is not None:
+                split_cols = [c for c in train.columns if c.lower() in _SPLIT_COLUMNS and c not in (id_col, target)]
+                train_cols = [c for c in train_cols if c not in split_cols]
+                test_cols = [c for c in test_cols if c not in split_cols]
             pair_order = id_col if os.environ.get("TYRELL_PAIR_ARM") in ("automl", "qwen") else None
             reconstructed = local is None and sample is None
             test_order, test_desc = pair_order, False
@@ -588,10 +706,10 @@ def prepare_postgres(task_path, output_dir, *, deadline=None, log=print, on_core
             available -= _export(conn, test, test_cols, output_dir / "test.csv", deadline,
                                  order=test_order, descending=test_desc, check_order=bool(reconstructed and test_order),
                                  memory_budget=available, id_column=id_col, progress=export_progress,
-                                 template_columns=columns if reconstructed else ())
+                                 template_columns=columns if reconstructed else (), where=test_where)
             _export(conn, train, train_cols, output_dir / "train.csv", deadline,
                     order=pair_order if id_col in train_cols else None,
-                    memory_budget=available, id_column=id_col, progress=export_progress)
+                    memory_budget=available, id_column=id_col, progress=export_progress, where=train_where)
             with (output_dir / "data_dictionary.csv").open("x", encoding="utf-8", newline="") as file:
                 writer = csv.writer(file)
                 writer.writerow(("feature", "role", "description"))
@@ -609,10 +727,12 @@ def prepare_postgres(task_path, output_dir, *, deadline=None, log=print, on_core
                 on_stats(phase="joins", joins=joins)
             try:
                 if deadline is None or deadline > join_start:
-                    # Optional references must leave most of the remaining time for training.
-                    join_deadline = None if deadline is None else join_start + (deadline - join_start) * 0.25
+                    # References are optional. Leave most of the remaining wall time for training.
+                    join_deadline = None if deadline is None else join_start + (deadline - join_start) * 0.4
+                    replay_options = {"replay": replay,
+                                      "event_counts": {kind: exports[kind]["rows"] for kind in ("train", "test")}} if replay else {}
                     enrich_postgres(conn, tables, train, test, id_col, target, text, output_dir, join_deadline, join_log,
-                                    on_audit=audit_join if on_stats else None)
+                                    on_audit=audit_join if on_stats else None, **replay_options)
                 else:
                     join_log("Достигнут лимит времени JOIN")
             finally:

@@ -1,11 +1,29 @@
 """Wall-clock supervision shared by the official CLI and the local diagnostics."""
-from contextlib import ExitStack
 import math
 import os
-from pathlib import Path
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
+from pathlib import Path
+
+
+def available_cpus():
+    affinity = getattr(os, "sched_getaffinity", None)
+    try:
+        count = len(affinity(0)) if affinity else os.cpu_count()
+    except OSError:
+        count = os.cpu_count()
+    return max(1, min(8, count or 1))
+
+
+def limit_openmp():
+    maximum = available_cpus()
+    try:
+        requested = int(os.environ.get("OMP_NUM_THREADS", maximum))
+    except ValueError:
+        requested = maximum
+    os.environ["OMP_NUM_THREADS"] = str(max(1, min(requested, maximum)))
 
 
 def time_limit(value=7200):
@@ -17,7 +35,7 @@ def time_limit(value=7200):
 
 def shutdown_reserve(limit):
     # Include interpreter startup/shutdown and process-tree termination, also in short smoke tests.
-    return min(2.0, limit / 4, max(0.35, 0.01 * limit))
+    return min(30.0, limit / 240)
 
 
 def worker_command(script, deadline, args):
@@ -60,14 +78,16 @@ def run_until(command, deadline, **popen_options):
 
 
 def _bundled_openmp():
-    """Locate a working wheel runtime if the Linux loader lacks the system name."""
+    """Locate a working wheel OpenMP runtime when the Linux loader lacks libgomp.so.1.
+
+    Slim containers often miss the system libgomp that LightGBM links against, while the
+    scikit-learn and XGBoost wheels ship their own copy."""
     import ctypes
     try:
         ctypes.CDLL("libgomp.so.1")
         return None
     except OSError:
         pass
-
     from importlib import metadata
     for package in ("scikit-learn", "xgboost"):
         try:
@@ -89,11 +109,17 @@ def _bundled_openmp():
 def supervised_exit(command, deadline, **popen_options):
     try:
         with ExitStack() as resources:
-            if sys.platform == "linux" and (runtime := _bundled_openmp()):
+            runtime = None
+            if sys.platform == "linux":
+                try:
+                    runtime = _bundled_openmp()
+                except Exception:
+                    runtime = None
+            if runtime:
                 from tempfile import TemporaryDirectory
 
-                # The dynamic loader reads LD_LIBRARY_PATH at process startup. Keep
-                # the alias alive for this worker and all of its model subprocesses.
+                # The dynamic loader reads LD_LIBRARY_PATH at process startup. Keep the alias
+                # alive for this worker and all of its model subprocesses.
                 directory = resources.enter_context(TemporaryDirectory(prefix="tyrell-openmp-"))
                 (Path(directory) / "libgomp.so.1").symlink_to(runtime)
                 env = popen_options.get("env")
@@ -101,8 +127,8 @@ def supervised_exit(command, deadline, **popen_options):
                 previous = child_env.get("LD_LIBRARY_PATH")
                 child_env["LD_LIBRARY_PATH"] = directory + (os.pathsep + previous if previous else "")
                 popen_options["env"] = child_env
+                print(f"OPENMP alias libgomp.so.1 -> {runtime.name}", file=sys.stderr, flush=True)
             return run_until(command, deadline, **popen_options).returncode
     except subprocess.TimeoutExpired:
-        print("Wall-clock deadline reached; stopped the worker and its descendants.",
-              file=sys.stderr, flush=True)
+        print("Wall-clock deadline reached; stopped the worker tree.", file=sys.stderr, flush=True)
         return 124

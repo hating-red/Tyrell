@@ -1,797 +1,1378 @@
+"""Competition entry point: python3 solution.py task.md."""
 import time
-
 PROCESS_STARTED = time.monotonic()
 
+import hashlib
 import json
+import math
 import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import sys
-
-from publication import TEMPLATE_ONLY, publication_run, published_result
-from time_budget import pop_worker_deadline, run_until, shutdown_reserve, supervised_exit, time_limit, worker_command
-
-
-CLI_DEADLINE = None
-if __name__ == "__main__":
-    CLI_DEADLINE = pop_worker_deadline()
-    if CLI_DEADLINE is None:
-        limit = time_limit(os.environ.get("TYRELL_TIME_LIMIT", 7200))
-        # Leave a small allowance to reap a blocked worker and exit before the platform cap.
-        CLI_DEADLINE = PROCESS_STARTED + limit - shutdown_reserve(limit)
-        output = Path(sys.argv[1] if len(sys.argv) > 1 else "task.md").absolute().parent / "submission.csv"
-        with publication_run():
-            code = supervised_exit(worker_command(__file__, CLI_DEADLINE, sys.argv[1:]), CLI_DEADLINE)
-            receipt = published_result(output)
-            print(f"SUBMISSION_STATE={receipt['state'] if receipt else TEMPLATE_ONLY}", flush=True)
-            raise SystemExit(code if receipt or code else 1)
-
-from contextlib import ExitStack, contextmanager
-import logging
 import tempfile
+import threading
+import traceback
+from itertools import product
 
-# Ограничения применяются до импорта pandas/numpy и наследуются процессами моделей.
-for _setting in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
-    os.environ[_setting] = "8"
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
 
-from data_tools import guess_task_spec, inspect_data
-from pipeline import check_result, write_fallback
+from publication import publication_run, published_result, receipt_directory
+from time_budget import limit_openmp, pop_worker_deadline, run_until, shutdown_reserve, supervised_exit, time_limit, worker_command
 
-
-def training_seconds(limit=7200):
-    limit = time_limit(limit)
-    return limit - min(60.0, limit * 0.05)
-
-
-TOTAL_SECONDS = training_seconds(os.environ.get("TYRELL_TIME_LIMIT", 7200))
-HARD_DEADLINE = [None]                # общий дедлайн: ни один эксперимент его не переживет
-SAFETY_SHARE = 0.06                   # быстрый страховочный ответ
-AUTO_SHARE = 0.25                     # базовый auto_train до LLM
-FINAL_SHARE = 0.2                     # остаток на финальный auto_train с лучшими признаками
-# One budget covers task identification, tool requests and failed transport attempts.
-MAX_LLM_CALLS = int(os.environ.get("TYRELL_MAX_LLM_CALLS", 2))
-LLM_USAGE = {"calls": 0, "prompt": 0, "completion": 0}
-FINAL_MAX_SEEDS = 8                   # сидов на тип модели в финальном auto_train
-ENSEMBLE_RESERVE = 300                # секунд на смесь экспериментов в конце
+limit_openmp()
 
 
 def log(message):
     print(message, file=sys.stderr, flush=True)
 
 
-def run_pipeline_worker(operation, payload, task_dir, timeout, *, result_line=False):
-    # Окружение наследуем, иначе часть библиотек не находит свои пакеты и HOME,
-    # но ключи LLM в код агента не передаем
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("OPENAI_", "PG"))
-           and k != "TYRELL_RUNTIME_STATS"}
-    env |= {
-        "PYTHONIOENCODING": "utf-8",
-        "OMP_NUM_THREADS": "8",
-        "OPENBLAS_NUM_THREADS": "8",
-    }
-    env.setdefault("HOME", str(task_dir))
-    deadline = time.monotonic() + timeout
-    if HARD_DEADLINE[0] is not None:
-        deadline = min(deadline, HARD_DEADLINE[0])
-    try:
-        # The interpreter locates sibling modules from the script path; data stays in the task directory.
-        script = Path(__file__).resolve().with_name("pipeline.py")
-        with tempfile.TemporaryFile() as request:
-            request.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
-            request.seek(0)
-            result = run_until(
-                [sys.executable, "-B", "-u", str(script), operation], deadline,
-                cwd=task_dir, stdin=request, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                encoding="utf-8", errors="replace", env=env,
-            )
-        return {
-            "stdout": (result.stdout.rstrip().rsplit("\n", 1)[-1] if result_line else result.stdout[-12000:]),
-            "stderr": result.stderr[-12000:],
-            "exit_code": result.returncode,
-        }
-    except subprocess.TimeoutExpired:
-        return {"error": "Превышено время выполнения кода."}
+def log_phase(name, started, *, budget=None, reason, **details):
+    payload = {"phase": name, "seconds": round(time.monotonic() - started, 3), "budget_seconds": budget,
+               "reason": reason, **details}
+    log("PHASE " + json.dumps(payload, ensure_ascii=False))
 
 
-def checkpoint_history(task_dir):
-    """Keep completed trials alongside the published CSV if a later model is interrupted."""
-    source = task_dir / ".tyrell_experiments.json"
-    if not source.is_file():
-        return []
-    history = json.loads(source.read_text(encoding="utf-8"))
-    output = Path(os.environ.get("TYRELL_OUTPUT_DIR") or task_dir)
-    if output != task_dir:
-        visible = [{k: v for k, v in trial.items() if k != "preds_file"} for trial in history]
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=output,
-                                         prefix=".tyrell-history-", delete=False) as tmp:
-            json.dump(visible, tmp, ensure_ascii=False)
-        try:
-            os.replace(tmp.name, output / source.name)
-        finally:
-            Path(tmp.name).unlink(missing_ok=True)
-    return history
-
-
-def experiment(task_dir, spec, budget, recipe="single", config=None, feature_code=None, *, deadline=None):
-    """Эксперимент в отдельном процессе: падение или утечка памяти не задевают агента."""
-    payload = {"task_spec": spec, "config": config or {}, "time_budget": budget,
-               "recipe": recipe, "feature_code": feature_code}
-    timeout = budget * 1.2 + min(90, TOTAL_SECONDS * 0.04)
-    if HARD_DEADLINE[0] is not None:
-        # Не дольше общего дедлайна: сабмит пишется атомарно, недоделанный шаг его не испортит
-        timeout = min(timeout, HARD_DEADLINE[0] - time.monotonic())
-    if deadline is not None:
-        timeout = min(timeout, deadline - time.monotonic())
-    if budget < 1 or timeout < 1:
-        return None, {"error": "Общее время работы истекло."}
-    result = run_pipeline_worker("experiment", payload, task_dir, timeout, result_line=True)
-    checkpoint_history(task_dir)
-    if result.get("exit_code") == 0:
-        try:
-            return json.loads(result["stdout"].strip().splitlines()[-1]), result
-        except (ValueError, IndexError):
-            pass
-    return None, result
-
-
-def ensemble(task_dir, spec, *, deadline=None):
-    """Смесь лучших экспериментов в отдельном процессе; сабмит меняется только при приросте больше шума."""
-    timeout = ENSEMBLE_RESERVE
-    if HARD_DEADLINE[0] is not None:
-        timeout = min(timeout, HARD_DEADLINE[0] - time.monotonic())
-    if deadline is not None:
-        timeout = min(timeout, deadline - time.monotonic())
-    if timeout < (2 if deadline is not None else 30):
-        return
-    result = run_pipeline_worker("ensemble", {"task_spec": spec}, task_dir, timeout)
-    checkpoint_history(task_dir)
-    output = result.get("stdout", "").strip().splitlines()
-    log(f"Ансамбль экспериментов: {output[-1] if result.get('exit_code') == 0 and output else str(result)[-1000:]}")
-
-
-def track_usage(response):
-    """Считаем токены: лимит LLM дневной, и по логу видно, сколько стоит прогон."""
-    # Поля читаем осторожно: сервер может вернуть usage в другом виде, запрос это не должно ломать
-    usage = getattr(response, "usage", None)
-    LLM_USAGE["calls"] += 1
-    LLM_USAGE["prompt"] += getattr(usage, "prompt_tokens", 0) or 0
-    LLM_USAGE["completion"] += getattr(usage, "completion_tokens", 0) or 0
-    log(f"LLM: запросов {LLM_USAGE['calls']}, токенов на входе {LLM_USAGE['prompt']}, "
-        f"на выходе {LLM_USAGE['completion']}")
-
-
-def diagnostic_usage():
-    return {"status": "waiting", "attempted_calls": 0, "responses": 0, "tool_calls": 0,
-            "completed_experiments": 0, "prompt_tokens": 0, "completion_tokens": 0, "trials": []}
-
-
-@contextmanager
-def quiet_api_logs():
-    # The SDK and its HTTP transport may include the URL or headers in debug records.
-    previous = logging.root.manager.disable
-    logging.disable(logging.CRITICAL)
-    try:
-        yield
-    finally:
-        logging.disable(previous)
-
-
-def diagnostic_tool():
-    from paired_research import _PARAMETERS
-
-    parameter_names = {key for limits in _PARAMETERS.values() for key in limits}
-    config = {
-        "model": {"type": "string", "enum": list(_PARAMETERS)},
-        "params": {"type": "object", "properties": {key: {"type": "number"} for key in sorted(parameter_names)},
-                   "additionalProperties": False},
-        "cat_encoding": {"type": "string", "enum": ["native", "frequency"]},
-        **{key: {"type": "boolean"} for key in ("auto_features", "entity_history", "categorical_ids")},
-    }
-    properties = {
-        "config": {"type": "object", "properties": config, "minProperties": 1, "additionalProperties": False},
-        "recipe": {"type": "string", "enum": ["single", "auto"]},
-        "time_budget": {"type": "number", "minimum": 30, "maximum": 2400},
-    }
-    return {"type": "function", "function": {"name": "run_experiment",
-            "description": "Train a candidate on the fixed validation folds and save it if accepted.",
-            "parameters": {"type": "object", "properties": properties,
-                           "required": list(properties), "additionalProperties": False}}}
-
-
-def diagnostic_arguments(raw):
-    from paired_research import _PARAMETERS
-
-    args = json.loads(raw)
-    if not isinstance(args, dict) or set(args) != {"recipe", "config", "time_budget"}:
-        raise ValueError("invalid_arguments")
-    cfg, recipe, budget = args["config"], args["recipe"], args["time_budget"]
-    if (not isinstance(cfg, dict) or set(cfg) - {"model", "params", "cat_encoding", "auto_features",
-                                                  "entity_history", "categorical_ids"}
-            or recipe not in ("single", "auto") or type(budget) not in (int, float) or not 30 <= budget <= 2400):
-        raise ValueError("invalid_configuration")
-    model = cfg.get("model", "lightgbm")
-    if not isinstance(model, str) or model not in _PARAMETERS or cfg.get("cat_encoding", "native") not in ("native", "frequency"):
-        raise ValueError("invalid_backend_or_encoding")
-    for flag in ("auto_features", "entity_history", "categorical_ids"):
-        if flag in cfg and type(cfg[flag]) is not bool:
-            raise ValueError("invalid_feature_flag")
-    params = cfg.get("params", {})
-    if not cfg or (set(cfg) == {"params"} and not params):
-        raise ValueError("empty_hypothesis")
-    if not isinstance(params, dict) or set(params) - _PARAMETERS[model].keys():
-        raise ValueError("unknown_parameters")
-    for key, value in params.items():
-        kind, lower, upper = _PARAMETERS[model][key]
-        if type(value) not in (int, float) or not lower <= value <= upper or (kind == "int" and type(value) is not int):
-            raise ValueError("parameter_out_of_bounds")
-    return args
-
-
-def diagnostic_experiment(call, task_dir, spec, deadline, state):
-    """Run a validated native tool call and corroborate its result with the local journal."""
-    if call.function.name != "run_experiment":
-        raise ValueError("unknown_tool")
-    args = diagnostic_arguments(call.function.arguments)
-    history_path = task_dir / ".tyrell_experiments.json"
-    index = len(json.loads(history_path.read_text(encoding="utf-8")))
-    slots = max(1, min(MAX_LLM_CALLS, 2) - state["attempted_calls"] + 1)
-    budget = min(args["time_budget"], (deadline - time.monotonic()) / slots)
-    trial = {"hypothesis": f"qwen-{len(state['trials']) + 1}", "tool": "run_experiment",
-             "recipe": args["recipe"], "config": args["config"], "journal_index": None, "complete": False, "score": None}
-    state["trials"].append(trial)
-    if budget < 1:
-        trial["error"] = "budget_exhausted"
-        return args, trial
-    result, _ = experiment(task_dir, spec, budget, recipe=args["recipe"], config=args["config"], deadline=deadline)
-    history = json.loads(history_path.read_text(encoding="utf-8"))
-    if result and len(history) == index + 1:
-        written = history[index]
-        if (written.get("recipe") == args["recipe"] and written.get("metric") == spec["metric"]
-                and written.get("fold_signature") and written["fold_signature"] == result.get("fold_signature")
-                and written.get("score") == result.get("score")):
-            trial["journal_index"] = index
-            trial["complete"] = bool(written.get("complete") and result.get("complete"))
-            trial["score"] = written["score"]
-            trial["saved"] = bool(written.get("saved"))
-    if trial["complete"]:
-        state["completed_experiments"] += 1
-    else:
-        trial["error"] = "experiment_incomplete"
-    return args, trial
-
-
-def ask_llm(client, messages, deadline, state, notify, *, tools=None):
-    """A failed transport still consumes one of the two available attempts."""
+def trial_fits(estimate, deadline):
     remaining = deadline - time.monotonic()
-    if remaining < 12 or state["attempted_calls"] >= min(2, MAX_LLM_CALLS):
+    overhead = min(30., max(2., remaining * .05))
+    return 1.3 * estimate + overhead <= remaining
+
+
+def run_trial(directory, spec, deadline, budget, config=None, recipe="single", *, estimate=None):
+    """Train in an isolated process. Keep the last complete CSV if a later trial fails."""
+    started = time.monotonic()
+    remaining = deadline - started
+    overhead = min(30., max(2., remaining * .05))
+    if not trial_fits(budget if estimate is None else estimate, deadline):
         return None
-    state["attempted_calls"] += 1
-    notify()
-    options = {"tools": tools, "parallel_tool_calls": False} if tools else {}
+    budget = min(budget, (remaining - overhead) / 1.3)
+    if budget < 1:
+        return None
+    request = {"task_spec": spec, "config": config or {}, "recipe": recipe, "time_budget": budget}
+    from pipeline import output_directory
+    request.update(output_dir=output_directory.get(), receipt_dir=receipt_directory.get())
+    environment = {k: v for k, v in os.environ.items()
+                   if not k.upper().startswith("OPENAI_") and k.upper() != "PGPASSWORD"}
+    script = Path(__file__).resolve().with_name("pipeline.py")
     try:
-        with quiet_api_logs():
-            response = client.chat.completions.create(
-                model=os.environ["OPENAI_MODEL"], messages=messages,
-                max_tokens=1024, timeout=min(45, remaining - 8), **options)
-        track_usage(response)
-        state.update(responses=LLM_USAGE["calls"], prompt_tokens=LLM_USAGE["prompt"],
-                     completion_tokens=LLM_USAGE["completion"])
-        notify()
-        return response
-    except Exception as error:
-        state["last_error"] = "api_error"
-        log(f"LLM request failed: {type(error).__name__}")
-        notify()
+        with tempfile.TemporaryFile() as stream:
+            stream.write(json.dumps(request, ensure_ascii=False).encode("utf-8"))
+            stream.seek(0)
+            proc = run_until([sys.executable, "-B", "-u", str(script)], min(deadline, started + budget + overhead),
+                             cwd=directory, env=environment, stdin=stream, stdout=subprocess.PIPE)
+        if proc.returncode == 0:
+            report = json.loads(proc.stdout.decode("utf-8").splitlines()[-1])
+            if "skipped" in report:
+                log(f"{recipe} {config or {}} skipped: {report['skipped']}")
+                return None
+            report["elapsed_seconds"] = time.monotonic() - started
+            if recipe == "tune":
+                return report
+            log(f"{recipe} {config or {}}: {report['metric']}={report['score']:.6f}, "
+                f"folds={report['n_folds_done']}, saved={report['saved']}")
+            prefix = "AP_TRIAL_FOLDS" if report["metric"] == "pr_auc" else "TRIAL_FOLDS"
+            log(f"{prefix} recipe={recipe} config={config or {}} "
+                f"scores={report['fold_scores']} saved={report['saved']}")
+            return report
+    except Exception:
+        log_error()
+    return None
+
+
+_CV_TOOL = "run_cv_experiment"
+_CV_FLAGS = {"auto_features", "event_activity", "causal_history", "hourly_extended", "log_target", "mae_shift", "child_agg"}
+# CatBoost leads by default (strongest on the public tables and what earlier runs used when the
+# container lacked libgomp); LightGBM/XGBoost replace it only when better on the task's own folds.
+_BACKENDS = ("catboost", "lightgbm", "xgboost")
+_LEVEL1 = ("hgb", "linear")
+_L1_METRICS = frozenset({"mae", "medae", "wmape", "smape"})
+
+
+def parse_model_object(content):
+    """Read a JSON object following a thinking block or inside a fenced answer."""
+    content = re.split(r"</think\s*>", content, flags=re.IGNORECASE)[-1]
+    blocks = re.findall(r"\x60{3}(?:json)?\s*(.*?)\x60{3}", content, re.IGNORECASE | re.DOTALL)
+    decoder = json.JSONDecoder()
+    for text in [*blocks, content]:
+        for match in re.finditer(r"\{", text):
+            try:
+                result, _ = decoder.raw_decode(text[match.start():])
+            except json.JSONDecodeError:
+                continue
+            if isinstance(result, dict):
+                return result
+    raise ValueError("The model did not return a JSON object")
+
+
+_LLM_ROLES = {
+    "analyst": (25, 800), "feature_engineer": (35, 1500), "planner": (20, 400), "critic": (20, 600),
+}
+_LLM_INPUT_LIMIT = 12_000
+_LLM_REQUEST_OVERHEAD = 128
+_LLM_CHARS_PER_TOKEN = 3.0
+# Per-call input caps (tokens) so that one request never consumes a whole role budget.
+_LLM_CALL_INPUT = {"analyst": 5200, "feature_engineer": 3600, "planner": 3000, "critic": 3000}
+
+
+def _llm_tokens(text):
+    """Conservative token estimate for mixed Cyrillic/Latin JSON prompts."""
+    return math.ceil(len(text) / _LLM_CHARS_PER_TOKEN) + 24
+_LLM_ROLE_GUIDANCE = {
+    "feature_engineer": "Prioritize audited feature changes. Prefer features with a clear domain meaning.",
+    "planner": "Prioritize the next experiment within the remaining time.",
+    "critic": "Use the existing evidence to avoid weak or redundant experiments.",
+}
+
+
+class TokenLedger:
+    """A task budget partitioned into independently enforced role budgets."""
+    def __init__(self, budget=60_000):
+        self.budget = max(0, int(budget))
+        self.limits = {role: self.budget * percent // 100 for role, (percent, _) in _LLM_ROLES.items()}
+        self.usage = {role: {"in": 0, "out": 0, "calls": 0} for role in self.limits}
+
+    def remaining(self, role):
+        spent = {key: result["in"] + result["out"] for key, result in self.usage.items()}
+        return self.budget - sum(spent.values()), self.limits[role] - spent[role]
+
+    def allows(self, role, estimated_input, max_output):
+        return min(self.remaining(role)) >= estimated_input + max_output
+
+    def charge(self, role, prompt_tokens, completion_tokens):
+        record = self.usage[role]
+        record["in"] += prompt_tokens
+        record["out"] += completion_tokens
+        record["calls"] += 1
+        task, remaining = self.remaining(role)
+        log(f"LLM role={role} in={prompt_tokens} out={completion_tokens} left_task={task} left_role={remaining}")
+
+
+_FEATURE_OPS = ("ratio", "diff", "sum", "product", "log1p", "eq", "concat")
+
+
+def _llm_schema(kind, payload):
+    if kind == "plan":
+        size = max(1, len(payload.get("candidates", ())))
+        return {"type": "object", "lenient": True, "required": ["order"], "additionalProperties": False,
+                "properties": {"order": {"type": "array", "maxItems": size,
+                                         "items": {"type": "integer", "minimum": 0, "maximum": size - 1}},
+                               "reason": {"type": "string", "maxLength": 600}}}
+    if kind == "features":
+        item = {"type": "object", "required": ["op", "a"],
+                "properties": {"op": {"type": "string", "enum": list(_FEATURE_OPS)},
+                               "a": {"type": "string", "maxLength": 200}, "b": {"type": "string", "maxLength": 200},
+                               "why": {"type": "string", "maxLength": 300}}}
+        return {"type": "object", "lenient": True, "required": ["features"], "additionalProperties": False,
+                "properties": {"features": {"type": "array", "maxItems": 12, "items": item}}}
+    if kind == "hypothesis":
+        fields = {flag: {"type": "boolean"} for flag in sorted(_CV_FLAGS)}
+        fields["model"] = {"type": "string", "enum": payload.get("spec", {}).get("available_backends", _BACKENDS)}
+        required = ["model"]
+    else:
+        evidence = payload.get("schema", {})
+        fields = {
+            "target_column": {"type": "string", "enum": evidence.get("possible_targets", ())[:20]},
+            "id_column": {"type": "string", "enum": evidence.get("possible_id_columns", ())[:20]},
+            "metric": {"type": "string", "enum": payload.get("metrics", ())[:30]},
+            "task_type": {"type": "string", "enum": ("binary", "multiclass", "regression")},
+            "probabilities": {"type": "boolean"},
+        }
+        required = ["target_column", "id_column", "metric", "task_type"]
+    return {"type": "object", "properties": fields, "required": required, "additionalProperties": False}
+
+
+def _llm_value(item, field):
+    kind = field["type"]
+    if kind == "boolean":
+        return type(item) is bool
+    if kind == "string":
+        return type(item) is str and len(item) <= field.get("maxLength", 400) and (
+            "enum" not in field or item in field["enum"])
+    if kind == "integer":
+        return type(item) is int and field.get("minimum", -2**31) <= item <= field.get("maximum", 2**31)
+    if kind == "array":
+        return (isinstance(item, list) and len(item) <= field.get("maxItems", 64)
+                and all(_llm_value(x, field["items"]) for x in item))
+    if kind == "object":
+        if not isinstance(item, dict) or not set(field.get("required", ())) <= item.keys():
+            return False
+        # Nested items may carry extra commentary keys; only declared keys are kept and checked.
+        for key in list(item):
+            if key not in field["properties"]:
+                item.pop(key)
+            elif not _llm_value(item[key], field["properties"][key]):
+                return False
+        return True
+    return False
+
+
+def _validate_llm_object(value, schema):
+    if not isinstance(value, dict) or not set(schema["required"]) <= value.keys():
+        raise ValueError("Invalid LLM object fields")
+    if not value.keys() <= schema["properties"].keys():
+        if schema.get("additionalProperties", False) is False and not schema.get("lenient"):
+            raise ValueError("Invalid LLM object fields")
+        value = {key: item for key, item in value.items() if key in schema["properties"]}
+    for key, item in value.items():
+        if not _llm_value(item, schema["properties"][key]):
+            raise ValueError("Invalid LLM object value")
+    return value
+
+
+def _llm_tools(schema):
+    return [{"type": "function", "function": {"name": _CV_TOOL, "description": "Propose a CV experiment.",
+                                               "parameters": schema}}]
+
+
+def _llm_request_text(messages, tools):
+    return json.dumps([messages, tools], ensure_ascii=False, separators=(",", ":"))
+
+
+def _bounded_llm_messages(kind, prompt, payload, schema, role, *, max_tokens=None, max_bytes=None):
+    """Whitelist a schema summary and bounded experiment metadata, never source rows."""
+    evidence = payload.get("schema", {})
+    columns = [str(value)[:100] for value in payload.get("features", ())[:60]]
+    spec = {key: payload.get("spec", {})[key] for key in ("task_type", "metric", "available_backends")
+            if key in payload.get("spec", {})}
+    trials = []
+    for trial in payload.get("trials", ())[-10:]:
+        cfg = trial.get("config", {})
+        row = {"config": {key: value for key, value in cfg.items() if key in _CV_FLAGS | {"model"}
+                          and isinstance(value, (str, bool))}}
+        if isinstance(trial.get("scores"), (list, tuple)):
+            row["scores"] = [value for value in trial["scores"][:10] if isinstance(value, (int, float))
+                             and math.isfinite(value)]
+        trials.append(row)
+    summary = {"features": columns, "feature_count": len(payload.get("features", ())), "spec": spec,
+               "schema": {key: [str(v)[:100] for v in evidence.get(key, ())[:20]]
+                          for key in ("possible_targets", "possible_id_columns", "sample_columns")},
+               "metrics": list(payload.get("metrics", ()))[:30], "trials": trials}
+    task = str(payload.get("task", ""))
+    system = prompt[:1500] + " " + _LLM_ROLE_GUIDANCE.get(role, "")
+    if kind == "spec":
+        system += " Return one JSON object matching this schema: " + json.dumps(schema, ensure_ascii=False)
+    else:
+        system += " Return one JSON object or call the declared CV tool."
+    text = json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
+    # Size task prose separately so trimming can never produce invalid JSON.
+    remaining = max(0, _LLM_INPUT_LIMIT - len(system) - len(text) - 80)
+    task = task[:remaining]
+    tools = _llm_tools(schema) if kind == "hypothesis" else []
+    while True:
+        content = json.dumps({"task": task, **summary}, ensure_ascii=False, separators=(",", ":"))
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": content}]
+        excess = len(system) + len(content) - _LLM_INPUT_LIMIT
+        if max_bytes is not None:
+            request_size = len(_llm_request_text(messages, tools).encode("utf-8"))
+            excess = max(excess, request_size - max_bytes)
+        if max_tokens is not None:
+            request_tokens = _llm_tokens(_llm_request_text(messages, tools))
+            excess = max(excess, int((request_tokens - max_tokens) * _LLM_CHARS_PER_TOKEN))
+        if excess <= 0:
+            return messages
+        if not task:
+            return None
+        task = task[:max(0, len(task) - max(1, excess // 2))]
+
+
+def _brain_messages(kind, prompt, payload, schema, role, *, max_tokens):
+    """Planner/feature-engineer prompt: schema metadata and CV summaries only, never data rows."""
+    spec = {key: value for key, value in schema.items() if key != "lenient"}
+    system = (prompt + " " + _LLM_ROLE_GUIDANCE.get(role, "") +
+              " Answer with one JSON object only, no prose, matching this schema: " +
+              json.dumps(spec, ensure_ascii=False, separators=(",", ":")))
+    body = dict(payload)
+    task = str(body.pop("task", ""))[:2500]
+    while True:
+        content = json.dumps({"task": task, **body}, ensure_ascii=False, separators=(",", ":"), default=str)
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": content}]
+        excess = _llm_tokens(_llm_request_text(messages, [])) - max_tokens
+        if excess <= 0 and len(system) + len(content) <= _LLM_INPUT_LIMIT:
+            return messages
+        if task:
+            task = task[:max(0, len(task) - max(200, int(excess * _LLM_CHARS_PER_TOKEN)))]
+            continue
+        trimmed = False
+        for key in ("columns", "candidates", "trials"):
+            if isinstance(body.get(key), list) and len(body[key]) > 5:
+                body[key] = body[key][:max(5, int(len(body[key]) * .7))]
+                trimmed = True
+                break
+        if not trimmed:
+            return None
+
+
+class ResearchModel:
+    """Research client with a single metered transport in the trusted broker."""
+    def __init__(self, mailbox=None):
+        self.remaining = {"spec": 2, "hypothesis": 8, "plan": 1, "features": 1}
+        self.mailbox = mailbox
+        self.mode = os.environ.get("TYRELL_LLM", "live").strip().lower()
+        self.enabled = self.mode == "live" and (mailbox is not None or all(
+            os.environ.get(k) for k in ("OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL")))
+        try:
+            budget = int(os.environ.get("TYRELL_LLM_TOKENS", "60000"))
+        except ValueError:
+            budget = 60_000
+        self.ledger = TokenLedger(budget)
+        self.extra_supported = True
+        self.last_tool = None
+        self.last_reason = None
+
+    def _disable(self, reason):
+        self.enabled = False
+        self.last_reason = reason
+        log(f"LLM status=disabled reason={reason}")
+
+    def report_usage(self):
+        log("LLM_USAGE " + json.dumps({"mode": self.mode, "budget": self.ledger.budget,
+                                       "roles": self.ledger.usage}, separators=(",", ":")))
+
+    def ask(self, kind, prompt, payload, deadline):
+        self.last_tool = None
+        self.last_reason = None
+        if not self.enabled or self.remaining[kind] <= 0:
+            return None
+        count = self.remaining[kind]
+        self.remaining[kind] -= 1
+        if self.mailbox is not None:
+            request = self.mailbox / f"{kind}-{count}.request"
+            reply = request.with_suffix(".reply")
+            staged = request.with_suffix(".tmp")
+            staged.write_text(json.dumps([kind, prompt, payload, deadline], default=str), encoding="utf-8")
+            staged.replace(request)
+            # The broker answers within one bounded LLM call; never idle until the search deadline.
+            wait_until = min(deadline, time.monotonic() + 200)
+            while time.monotonic() < wait_until:
+                if reply.exists():
+                    result, self.enabled, self.last_tool, self.last_reason = json.loads(reply.read_text(encoding="utf-8"))
+                    return result
+                time.sleep(.1)
+            return None
+        role = {"spec": "analyst", "plan": "planner", "features": "feature_engineer"}.get(kind) or (
+            "planner", "feature_engineer", "critic")[(8 - count) % 3]
+        schema = _llm_schema(kind, payload)
+        max_tokens = min(_LLM_CALL_INPUT[role],
+                         min(self.ledger.remaining(role)) - _LLM_ROLES[role][1] - _LLM_REQUEST_OVERHEAD)
+        builder = _brain_messages if kind in ("plan", "features") else _bounded_llm_messages
+        messages = (builder(kind, prompt, payload, schema, role, max_tokens=max_tokens)
+                    if max_tokens > 200 else None)
+        if not messages:
+            self.last_reason = "token_budget"
+            log(f"LLM role={role} status=skipped reason=token_budget")
+            return None
+        return self.llm_call(role, messages, schema, deadline=deadline, using_tool=kind == "hypothesis")
+
+    def llm_call(self, role, messages, schema, *, deadline, using_tool=False):
+        self.last_tool = None
+        self.last_reason = None
+        if self.mode != "live" or not self.enabled:
+            return None
+        model = os.environ["OPENAI_MODEL"]
+        key = hashlib.sha256(json.dumps([model, role, messages], ensure_ascii=False,
+                                        sort_keys=True).encode("utf-8")).hexdigest()
+        root = Path(os.environ.get("TYRELL_LLM_CACHE", str(Path.home() / ".tyrell" / "llm-cache")))
+        path = root / (key + ".json")
+        try:
+            cached = json.loads(path.read_text(encoding="utf-8"))
+            result = _validate_llm_object(cached["result"], schema)
+            self.last_tool = _CV_TOOL if using_tool and cached.get("used_tool") else None
+            log(f"LLM role={role} status=cache_hit")
+            return result
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+
+        from openai import APIStatusError, OpenAI
+
+        max_output = _LLM_ROLES[role][1]
+        tools = _llm_tools(schema) if using_tool else []
+        serialized = _llm_request_text(messages, tools)
+        if sum(len(message["content"]) for message in messages) > _LLM_INPUT_LIMIT:
+            self.last_reason = "input_limit"
+            return None
+        reserved_input = _llm_tokens(serialized) + _LLM_REQUEST_OVERHEAD
+        for attempt in range(2):
+            if deadline - time.monotonic() <= 5:
+                self.last_reason = "deadline"
+                return None
+            if not self.ledger.allows(role, reserved_input, max_output):
+                self.last_reason = "token_budget"
+                log(f"LLM role={role} status=skipped reason=token_budget")
+                return None
+            options = {}
+            if self.extra_supported:
+                # Qwen3 behind the platform gateway: without this the hidden reasoning consumes
+                # the whole output budget and the answer comes back empty or truncated.
+                options["reasoning_effort"] = "none"
+            else:
+                options["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
+            if tools:
+                options.update(tools=tools, tool_choice={"type": "function", "function": {"name": _CV_TOOL}},
+                               parallel_tool_calls=False)
+            try:
+                with OpenAI(base_url=os.environ["OPENAI_BASE_URL"], api_key=os.environ["OPENAI_API_KEY"],
+                            timeout=min(90, deadline-time.monotonic()), max_retries=0) as client:
+                    response = client.chat.completions.create(
+                        model=model, max_tokens=max_output, messages=messages, **options)
+            except APIStatusError as error:
+                status = error.status_code
+                body = getattr(error, "body", None)
+                detail = (str(error) + " " + str(body)).lower()
+                quota_errors = ("insufficient_quota", "quota_exceeded", "rate_limit", "context_length_exceeded",
+                                "token_limit", "maximum context length", "tokens per minute")
+                if status == 429 or any(code in detail for code in quota_errors):
+                    self.ledger.charge(role, reserved_input, 0)
+                    self._disable("rate_or_token_limit")
+                    return None
+                if status == 400 and self.extra_supported and attempt == 0:
+                    # A rejected request has no completion. Charge its reserved input
+                    # before checking the budget again for the sole compatibility retry.
+                    self.ledger.charge(role, reserved_input, 0)
+                    self.extra_supported = False
+                    continue
+                self.ledger.charge(role, reserved_input, 0)
+                self._disable(f"http_{status}")
+                return None
+            except Exception:
+                self.ledger.charge(role, reserved_input, max_output)
+                self._disable("sdk_error")
+                return None
+
+            usage = getattr(response, "usage", None)
+            actual_in = getattr(usage, "prompt_tokens", None)
+            actual_out = getattr(usage, "completion_tokens", None)
+            self.ledger.charge(role, actual_in if type(actual_in) is int and actual_in >= 0 else reserved_input,
+                               actual_out if type(actual_out) is int and actual_out >= 0 else max_output)
+            if min(self.ledger.remaining(role)) < 0:
+                self._disable("reported_usage_exceeded_budget")
+                return None
+            try:
+                message = response.choices[0].message
+                calls = getattr(message, "tool_calls", None) or []
+                if calls:
+                    if not using_tool or len(calls) != 1 or calls[0].function.name != _CV_TOOL:
+                        raise ValueError("Unexpected LLM tool")
+                    try:
+                        value = json.loads(calls[0].function.arguments)
+                    except (TypeError, ValueError):
+                        value = parse_model_object(str(calls[0].function.arguments or ""))
+                else:
+                    value = parse_model_object(message.content or "")
+                result = _validate_llm_object(value, schema)
+            except (ValueError, IndexError, TypeError, AttributeError):
+                self.last_reason = "invalid_json_or_schema"
+                log(f"LLM role={role} status=fallback reason=invalid_json_or_schema")
+                return None
+            self.last_tool = _CV_TOOL if calls else None
+            try:
+                root.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=root, delete=False) as write:
+                    staged = Path(write.name)
+                    json.dump({"result": result, "used_tool": bool(calls)}, write, ensure_ascii=False)
+                try:
+                    staged.replace(path)
+                finally:
+                    staged.unlink(missing_ok=True)
+            except OSError:
+                log(f"LLM role={role} status=cache_unavailable")
+            return result
         return None
 
 
-def compact_summary(summary):
-    """Сводка для LLM без описаний колонок: они уже есть в task.md, а токены тратят дневной лимит."""
-    out = {k: summary[k] for k in ("possible_targets", "possible_id_columns", "sample_columns") if k in summary}
-    out["columns_format"] = "name, dtype, missing, unique"
-    for part in ("train", "test"):
-        info = summary.get(part, {})
-        out[part] = {"rows": info.get("rows"), "columns": [
-            [c["name"], c["dtype"], c["missing"], c["unique"]] for c in info.get("columns", [])]}
-    return json.dumps(out, ensure_ascii=False)
+def serve_research_model(directory, stop, model=None):
+    try:
+        model = model or ResearchModel()
+    except Exception:
+        log_error()
+        return
+    while not stop.wait(.1):
+        for request in directory.glob("*.request"):
+            taken = request.with_suffix(".taken")
+            try:
+                request.replace(taken)
+            except OSError:
+                continue
+            try:
+                args = json.loads(taken.read_text(encoding="utf-8"))
+                result = model.ask(*args)
+            except Exception:
+                # One failed request must not stop the broker; the worker gets an empty answer.
+                log_error()
+                result = None
+            try:
+                reply = request.with_suffix(".writing")
+                reply.write_text(json.dumps([result, model.enabled, model.last_tool, model.last_reason],
+                                            default=str), encoding="utf-8")
+                reply.replace(request.with_suffix(".reply"))
+                taken.unlink(missing_ok=True)
+            except Exception:
+                log_error()
 
 
-def resolve_spec(client, task, summary, guess, deadline, state=None, notify=lambda: None):
-    """Уверенной эвристике верим; иначе просим LLM уточнить task_spec и проверяем ответ."""
-    spec, confident = guess
-    if confident or client is None:
-        return spec
-    messages = [
-        {"role": "system", "content": "Определи task_spec задачи. Ответь только JSON с ключами "
-                                      "target_column, id_columns (список из одной колонки), task_type "
-                                      "(regression, binary, multiclass), metric, probabilities."},
-        {"role": "user", "content": task + "\n\nСводка данных:\n" + compact_summary(summary)
-                                    + "\n\nПредположение по данным:\n" + json.dumps(spec, ensure_ascii=False)},
-    ]
-    if state is None:
-        state = diagnostic_usage()
-    # A usable local guess leaves at least one request for an experiment.
-    attempts = 1 if spec.get("target_column") else 2
-    for attempt in range(attempts):
-        response = ask_llm(client, messages, deadline, state, notify)
-        if response is None:
+def redact(detail):
+    for key in ("OPENAI_API_KEY", "PGPASSWORD"):
+        if os.environ.get(key):
+            detail = detail.replace(os.environ[key], "[redacted]")
+    return detail
+
+
+def log_error():
+    log(redact(traceback.format_exc()))
+
+
+def resolve_task(directory, text, model, deadline, early=None):
+    from data_tools import guess_task_spec, inspect_data, load_data, positive_class_spec, target_constraints, PROBA_METRICS
+    from training import METRICS
+    guess = None
+    try:
+        guess, certain = guess_task_spec(directory, text)
+        if early:
+            early(guess)
+        if certain or not model.enabled:
+            return guess
+    except ValueError:
+        log_error()
+    summary = inspect_data(directory)
+    evidence = {k: summary[k] for k in ("possible_targets", "possible_id_columns", "sample_columns")}
+    while model.enabled and model.remaining["spec"] and deadline - time.monotonic() > 5:
+        candidate = model.ask("spec", "Identify target_column, id_column, metric, task_type and probabilities "
+                              "from these materials. Use one of the listed metrics.",
+                              {"task":text[:9000],"schema":evidence,"metrics":list(METRICS)}, deadline)
+        if not candidate:
             continue
+        target, key, metric = (candidate.get(k) for k in ("target_column","id_column","metric"))
+        kind = candidate.get("task_type")
+        if not all(isinstance(c,str) for c in (target,key,metric,kind)):
+            continue
+        if (target not in evidence["possible_targets"] or key not in evidence["possible_id_columns"]
+                or metric not in METRICS or kind not in METRICS[metric].task_types):
+            continue
+        spec = {"target_column":target,"id_columns":[key],"metric":metric,"task_type":kind,
+                "probabilities":metric in PROBA_METRICS or len(evidence["sample_columns"])>2}
+        data = load_data(directory, spec)
+        if kind == "regression" and spec["probabilities"]:
+            continue
+        if kind in ("binary", "multiclass") and (data["y_train"].nunique() > 2) != (kind == "multiclass"):
+            continue
+        return spec | positive_class_spec(text, data["y_train"], kind) | target_constraints(text,target,data["y_train"],kind)
+    if guess:
+        return guess
+    raise ValueError("Could not identify a supported task from the schema and template")
+
+
+def hypothesis(model, task, spec, columns, trials, deadline):
+    config = model.ask("hypothesis", "Propose ONE new CV experiment. Output a compact object such as "
+                       '{"model":"xgboost","auto_features":true}. '
+                       "Choose a model from available_backends. Optional boolean flags: auto_features, "
+                       "event_activity, causal_history, hourly_extended, child_agg, log_target, mae_shift. The last two are for MAE only. "
+                       "Use prior results and avoid any configuration already tried.",
+                       {"task":task[:6000],"spec":spec,"features":columns[:60],"trials":trials[-10:]}, deadline)
+    flags = _CV_FLAGS
+    if (config and set(config) <= flags | {"model"} and config.get("model") in spec.get("available_backends", _BACKENDS)
+            and all(type(config[k]) is bool for k in flags & config.keys())):
+        if spec["metric"] in _L1_METRICS or not (config.get("log_target") or config.get("mae_shift")):
+            return config
+    return None
+
+
+_DERIVED_COLUMN = re.compile(r"__(?:lag|mean|delta|dev|min|max|std|rank|count)\d|__agg_|__age_s$|__isna$|__ref_date$")
+
+
+def _column_profile(directory, spec, limit=80):
+    """Column names, kinds, cardinality and catalog descriptions: no data rows leave the worker."""
+    import pandas as pd
+
+    train = pd.read_csv(directory / "train.csv", nrows=3000, dtype=str, keep_default_na=False,
+                        na_values=[""], encoding="utf-8-sig")
+    test_columns = set(pd.read_csv(directory / "test.csv", nrows=0, encoding="utf-8-sig").columns)
+    descriptions = {}
+    dictionary = directory / "data_dictionary.csv"
+    if dictionary.is_file():
         try:
-            text = response.choices[0].message.content or ""
-            answer = json.loads(text[text.index("{"):text.rindex("}") + 1])
-            candidate = spec | {k: answer[k] for k in spec if k in answer}
-            from training import METRICS
-            metric = METRICS.get(candidate.get("metric"))
-            ids = candidate.get("id_columns")
-            targets = summary.get("possible_targets", []) + [spec["target_column"]]
-            identifiers = summary.get("possible_id_columns", []) + (spec.get("id_columns") or [])
-            if (isinstance(candidate.get("target_column"), str) and candidate["target_column"] in targets
-                    and isinstance(ids, list) and len(ids) == 1
-                    and ids[0] in identifiers and metric and candidate.get("task_type") in metric.task_types
-                    and isinstance(candidate.get("probabilities"), bool)):
-                return candidate
-        except Exception as error:
-            log(f"Не удалось уточнить task_spec (попытка {attempt + 1}): {type(error).__name__}")
+            frame = pd.read_csv(dictionary, dtype=str, keep_default_na=False)
+            descriptions = dict(zip(frame.iloc[:, 0], frame.get("description", frame.iloc[:, -1])))
+        except Exception:
+            descriptions = {}
+    skip = {spec.get("target_column"), *spec.get("id_columns", ()), spec.get("time_column"),
+            *spec.get("excluded_features", ())}
+    rows = []
+    for name in train.columns:
+        if name in skip or name not in test_columns or _DERIVED_COLUMN.search(name):
+            continue
+        column = train[name]
+        present = column.notna()
+        if not present.any():
+            continue
+        numeric = pd.to_numeric(column, errors="coerce")
+        if numeric.notna().sum() >= .95 * present.sum():
+            kind = "numeric"
+        elif pd.to_datetime(column.dropna().head(50), errors="coerce", format="mixed").notna().mean() > .9:
+            continue
+        else:
+            kind = "categorical"
+        row = {"name": name, "type": kind, "nunique": int(column.nunique())}
+        if descriptions.get(name):
+            row["description"] = str(descriptions[name])[:90]
+        rows.append(row)
+        if len(rows) >= limit:
+            break
+    return rows
+
+
+_FEATURE_PROMPT = (
+    "You are the feature engineer of an AutoML research agent. Propose up to 10 NEW row-level features "
+    "that are likely to improve the model for this task. Use only the listed columns and operations: "
+    "ratio(a,b)=a/b, diff(a,b)=a-b, sum(a,b), product(a,b) for numeric columns; log1p(a) for a skewed "
+    "numeric column; eq(a,b)=1 when two columns hold the same value (e.g. a user attribute equals an ad "
+    "targeting attribute); concat(a,b)=joint category of two low-cardinality categorical columns. Gradient "
+    "boosting already models single columns, so prefer interactions with a clear domain meaning. "
+    'Return {"features":[{"op":"ratio","a":"col1","b":"col2","why":"..."}]}.')
+
+
+def propose_features(model, task, spec, directory, deadline):
+    """LLM feature engineer: validated, row-local proposals tested later as one CV variant."""
+    if not model.enabled or not model.remaining.get("features"):
+        return []
+    try:
+        profile = _column_profile(directory, spec)
+    except Exception:
+        log_error()
+        return []
+    if len(profile) < 2:
+        return []
+    kinds = {row["name"]: row for row in profile}
+    payload = {"task": task, "spec": {k: spec.get(k) for k in ("task_type", "metric", "target_column")},
+               "columns": profile}
+    answer = model.ask("features", _FEATURE_PROMPT, payload, deadline)
+    proposals = []
+    for item in (answer or {}).get("features", []):
+        op, a, b = item.get("op"), item.get("a"), item.get("b") or ""
+        if a not in kinds or (b and b not in kinds) or (b == a):
+            continue
+        numeric = lambda name: kinds[name]["type"] == "numeric"
+        if op in ("ratio", "diff", "sum", "product"):
+            valid = bool(b) and numeric(a) and numeric(b)
+        elif op == "log1p":
+            valid, b = numeric(a), ""
+        elif op == "eq":
+            valid = bool(b)
+        elif op == "concat":
+            valid = bool(b) and all(kinds[name]["nunique"] <= 60 for name in (a, b))
+        else:
+            valid = False
+        spec_item = [op, a, b]
+        if valid and spec_item not in proposals:
+            proposals.append(spec_item)
+    log(f"LLM_FEATURES proposed={len(proposals)} {proposals[:10]}")
+    return proposals[:10]
+
+
+_PLAN_PROMPT = (
+    "You are the research planner of an AutoML agent with a fixed time budget. Order the candidate "
+    "experiments so that the ones most likely to improve the validation metric over the baseline run first. "
+    "Accepted feature groups are kept and combined with later candidates, so put the strongest feature "
+    "groups first. Consider the task, the metric and the data size; candidates that do not fit go last. "
+    'Return {"order":[candidate ids, best first],"reason":"one sentence"}.')
+
+
+def plan_queue(model, task, spec, baseline, variants, deadline):
+    """LLM planner: reorders (never drops) the deterministic queue; the original order is the fallback."""
+    if not model.enabled or not model.remaining.get("plan") or len(variants) < 3:
+        return variants
+    backend = (baseline or {}).get("backend")
+    # Linear/HGB swaps only diversify the final ensemble: they stay last, outside the plan.
+    tail = [v for v in variants if v.get("model") in _LEVEL1 and set(v) <= {"model"}]
+    variants = [v for v in variants if v not in tail]
+    if len(variants) < 2:
+        return variants + tail
+    candidates = []
+    for index, config in enumerate(variants):
+        shown = {key: (f"{len(value)} proposed features" if key == "llm_features" else value)
+                 for key, value in config.items() if not (key == "model" and value == backend)}
+        candidates.append({"id": index, "change": shown or {"model": config.get("model")}})
+    payload = {"task": task, "spec": {k: spec.get(k) for k in ("task_type", "metric", "label_delay_unit")},
+               "baseline": {"model": backend, "cv_score": (baseline or {}).get("score"),
+                            "greater_is_better": (baseline or {}).get("greater_is_better")},
+               "candidates": candidates}
+    answer = model.ask("plan", _PLAN_PROMPT, payload, deadline)
+    order = []
+    for index in (answer or {}).get("order", []):
+        if 0 <= index < len(variants) and index not in order:
+            order.append(index)
+    if not order:
+        return variants + tail
+    planned = [variants[i] for i in order] + [v for i, v in enumerate(variants) if i not in set(order)]
+    log(f"LLM_PLAN order={order} reason={str((answer or {}).get('reason', ''))[:200]!r}")
+    return planned + tail
+
+
+def run_agent(task_path, directory, deadline):
+    from pipeline import output_directory, schema_fallback, check_result
+    from postgres_loader import _local_sample
+    output = output_directory.set(str(task_path.parent))
+    try:
+        task = task_path.read_text(encoding="utf-8-sig")
+        template = _local_sample(task_path, task)
+        if template:
+            schema_fallback(template, task, task_path.parent / "submission.csv")
+        spec = research(task_path, directory, deadline)
+        check_result(directory, spec)
+    except Exception:
+        log_error()
+        if not published_result(task_path.parent / "submission.csv"):
+            raise
+    finally:
+        output_directory.reset(output)
+
+
+_STAGE_B_FEATURES = ("interval_features", "event_calendar", "fold_preprocess")
+
+
+def _loss_variants(spec, baseline, accepted_features=()):
+    if not baseline or not spec.get("available_backends"):
+        return []
+    backend = baseline.get("backend", spec["available_backends"][0])
+    candidates = baseline.get("feature_candidates", {})
+    full = {"auto_features": True} | {key: True for key in ("hourly_extended", "event_activity", "causal_history", "child_agg")
+                                     if candidates.get(key)}
+    variants = [full]
+    for key in _STAGE_B_FEATURES:
+        if key in accepted_features:
+            full = full | {key: True}
+            variants.append(full)
+    if spec.get("task_type") == "regression" or spec["metric"] in _L1_METRICS:
+        if spec["metric"] not in _L1_METRICS:
+            variants.append(full | {"mae_objective": "l1"})
+        variants.append(full | {"mae_objective": "huber"})
+        if spec["metric"] != "rmsle":
+            variants.append(full | {"log_target": True})
+        if candidates.get("sqrt_target"):
+            variants.append(full | {"sqrt_target": True})
+        if spec["metric"] in _L1_METRICS:
+            variants.append({"mae_shift": True})
+    if spec["metric"] == "pr_auc":
+        regularized = full | {"regularized_ap": True}
+        variants.extend([regularized, regularized | {"es_metric": "logloss"}])
+        if candidates.get("causal_history"):
+            variants.extend([full | {"history_since_positive": False},
+                             *(full | {"history_smoothing": m} for m in (5., 30.))])
+    return [{"model": backend} | variant for variant in variants]
+
+
+def choose_variant(spec, baseline, *, include_losses=True):
+    if spec.get("audit_required"):
+        models = spec["available_backends"]
+        if not baseline or not models:
+            return []
+        backend = baseline.get("backend", models[0])
+        candidates = baseline.get("feature_candidates", {})
+        variants = [{"auto_features": True}, {"rare_min_freq": 5}]
+        if candidates.get("child_agg"):
+            # Aggregates of one-to-many tables are often the main signal of entity-level tasks.
+            variants = [{"child_agg": True}, {"auto_features": True, "child_agg": True}] + variants
+        variants.extend({key: True} for key in ("interval_features", "event_calendar") if candidates.get(key))
+        variants.append({"fold_preprocess": True})
+        if spec["metric"] == "pr_auc":
+            variants.append({"es_metric": "logloss"})
+        if candidates.get("hourly_extended"):
+            variants.extend([{"hourly_extended": True}, {"auto_features": True, "hourly_extended": True}])
+        if candidates.get("event_activity"):
+            variants.append({"auto_features": True, "event_activity": True})
+        if candidates.get("causal_history"):
+            variants.extend([
+                {"auto_features": True, "causal_history": True},
+                {"auto_features": True, "event_activity": True, "causal_history": True},
+            ])
+        if ("catboost" in models and (baseline.get("split") or {}).get("type") == "time"
+                and not spec.get("label_delay_unit")):
+            if backend != "catboost":
+                variants.append({"model": "catboost"})
+            variants.append({"model": "catboost", "catboost_ordered_ctr": True})
+        # Linear/HGB models diversify the final ensemble; they should not delay the feature search.
+        variants += [{"model": name} for name in _LEVEL1 if name in models and name != backend]
+        variants = [{"model": backend} | variant for variant in variants]
+        if include_losses:
+            variants.extend(option for option in _loss_variants(spec, baseline) if option not in variants)
+        return variants
+    variants = []
+    if baseline and (baseline.get("split") or {}).get("type") == "time":
+        available = baseline.get("feature_candidates", {})
+        if available.get("entity_history"):
+            variants.append({"auto_features": True, "entity_history": True})
+        if spec["metric"] == "mae":
+            variants.append({"auto_features": True, "log_target": True})
+        if available.get("ad_history"):
+            variants.extend([
+                {"auto_features": True, "ad_history": True},
+                {"auto_features": True, "ad_history": True, "entity_history": True},
+            ])
+    variants.extend([{"auto_features": True}, {"target_encoding": True}])
+    backend = (baseline or {}).get("config", {}).get("model")
+    if spec["metric"] == "pr_auc" and backend and backend != "lightgbm":
+        return [{"model": backend} | variant for variant in variants]
+    return variants
+
+
+_CARRY_FEATURES = ("auto_features", "event_activity", "causal_history", "hourly_extended", "interval_features",
+                   "event_calendar", "fold_preprocess", "rare_min_freq", "child_agg", "llm_features")
+_SEARCH_FEATURES = ("auto_features", "causal_history", "event_activity", "hourly_extended", "child_agg", "llm_features",
+                    "log_target", "mae_shift", "history_window", "history_smoothing", "mae_objective", "recency_days",
+                    "rare_min_freq", "catboost_ordered_ctr", "es_metric", "class_weight", "interval_features",
+                    "event_calendar", "fold_preprocess", "sqrt_target", "regularized_ap", "history_since_positive")
+
+
+def _trial_key(config):
+    cleaned = {key: value for key, value in config.items()
+               if value is not None and value != {} and (value is not False or key == "history_since_positive")}
+    if cleaned.get("seed") == 42:
+        cleaned.pop("seed")
+    return json.dumps(cleaned, sort_keys=True)
+
+
+_FINAL_RESERVE = 400.
+_CHECKPOINT_INTERVAL = 900.
+_MAX_STALE_TRIALS = 8
+_DIVERSE_PARAMS = {
+    "lightgbm": [{"num_leaves": 15, "min_child_samples": 40, "feature_fraction": .6},
+                 {"num_leaves": 255, "min_child_samples": 10, "learning_rate": .03},
+                 {"extra_trees": True, "feature_fraction": .7},
+                 {"feature_fraction": .4, "bagging_fraction": .6, "lambda_l2": 10.}],
+    "xgboost": [{"max_depth": 4, "min_child_weight": 10.}, {"max_depth": 10, "colsample_bytree": .5}],
+    "catboost": [{"depth": 8, "l2_leaf_reg": 5.}, {"depth": 4}],
+}
+
+
+def _extended_search(directory, spec, deadline, winner, tested, estimates, retired, *, checkpoint=None):
+    from math import sqrt
+    from pipeline import experiment_history
+    from training import REGULARIZED_PARAMS, compare_results
+
+    def rank():
+        rows = [row for row in experiment_history(directory) if row.get("complete") and row.get("recipe") == "single"
+                and row.get("quality_flags_pass") is not False]
+        return sorted(rows, key=lambda row: -row["score"] if row["greater_is_better"] else row["score"])
+
+    def model_config(row, model):
+        raw = row["config"] if row else {key: winner[key] for key in _SEARCH_FEATURES if key in winner}
+        return {key: raw[key] for key in (*_SEARCH_FEATURES, "params", "num_boost_round", "early_stopping_rounds")
+                if key in raw and (raw[key] or key == "history_since_positive")} | {"model": model}
+
+    def best_configs():
+        rows = rank()
+        return {model: model_config(next((row for row in rows if row["config"].get("model") == model), None), model)
+                for model in estimates if model in REGULARIZED_PARAMS and retired.get(model) != "next_trial_does_not_fit"}
+
+    def queue():
+        for model, config in best_configs().items():
+            budget = min(180., max(18., 1.8 * estimates[model]))
+            if not trial_fits(budget + estimates[model], deadline):
+                continue
+            began = time.monotonic()
+            report = run_trial(directory, spec, deadline, budget, config, "tune", estimate=budget)
+            params = (report or {}).get("tuned_params")
+            diagnostics = (report or {}).get("tune_diagnostics", {})
+            log_phase("optuna_prefix", began, budget=budget, model=model,
+                      **({"n_trials": 0, "completed": 0, "prefix_max": None} | diagnostics),
+                      reason="parameters_selected" if params else "no_complete_trial")
+            if params:
+                yield config | {"params": params}, 1.25
+        configs = best_configs()
+        for model, config in configs.items():
+            rate = "eta" if model == "xgboost" else "learning_rate"
+            params = dict(config.get("params", {}))
+            params.pop("learning_rate" if model == "xgboost" else "eta", None)
+            yield config | {"params": params | {rate: .02}, "num_boost_round": 8000,
+                            "early_stopping_rounds": 250}, 1.8
+        for round_idx in range(2):
+            for model, config in configs.items():
+                yield config | {"params": config.get("params", {}) | REGULARIZED_PARAMS[model][round_idx]}, 1.15
+        top = []
+        for row in rank():
+            model = row["config"].get("model")
+            if model not in configs:
+                continue
+            config = model_config(row, model)
+            if config not in top:
+                top.append(config)
+            if len(top) == 3:
+                break
+        for seed, config in product((101, 263, 419, 587), top):
+            yield config | {"seed": seed}, 1.
+
+    incumbent = next(iter(rank()), None)
+    attempts = completed = stale = 0
+    reason = "queue_exhausted"
+    last_checkpoint = time.monotonic()
+    for config, multiplier in queue():
+        if time.monotonic() >= deadline:
+            reason = "fit_deadline"
+            break
+        model = config["model"]
+        estimate = multiplier * estimates[model]
+        if not trial_fits(estimate, deadline):
+            retired[model] = "next_trial_does_not_fit"
+            continue
+        key = _trial_key(config)
+        if key in tested:
+            continue
+        tested.add(key)
+        attempts += 1
+        stale += 1
+        report = run_trial(directory, spec, deadline, min(420., max(24., 1.55 * estimate)), config,
+                           estimate=estimate)
+        if report and report["complete"]:
+            completed += 1
+            estimates[model] = max(2., report.get("elapsed_seconds", report["fit_time"]), .75 * estimates[model])
+            if incumbent is None:
+                incumbent, stale = report, 0
+            elif incumbent.get("fold_signature") == report.get("fold_signature"):
+                paired = compare_results(incumbent, report)
+                noise = paired["diff_std"] / sqrt(len(paired["diffs"]))
+                if paired["diff_mean"] > noise:
+                    incumbent, stale = report, 0
+        if checkpoint and time.monotonic() - last_checkpoint >= _CHECKPOINT_INTERVAL:
+            checkpoint()
+            last_checkpoint = time.monotonic()
+        if stale >= _MAX_STALE_TRIALS:
+            reason = "stagnation"
+            break
+    if reason == "queue_exhausted" and time.monotonic() >= deadline:
+        reason = "fit_deadline"
+    diverse = failures = 0
+    if reason in ("stagnation", "queue_exhausted") and completed:
+        # Remaining time builds diverse, validated ensemble members (other capacities and seeds)
+        # instead of ending the run early; every member keeps the shared folds and is cross-fitted.
+        configs = best_configs()
+        ranked = []
+        for row in rank():
+            model = row["config"].get("model")
+            if model in configs:
+                config = model_config(row, model)
+                if config not in ranked:
+                    ranked.append(config)
+        extra = [(configs[m] | {"params": configs[m].get("params", {}) | params}, 1.3)
+                 for m, options in _DIVERSE_PARAMS.items() if m in configs for params in options]
+        extra += [(config | {"seed": seed}, 1.) for seed in (701, 809, 907) for config in ranked[:2]]
+        for config, multiplier in extra:
+            if time.monotonic() >= deadline:
+                break
+            model = config["model"]
+            estimate = multiplier * estimates[model]
+            if not trial_fits(estimate, deadline):
+                continue
+            key = _trial_key(config)
+            if key in tested:
+                continue
+            tested.add(key)
+            report = run_trial(directory, spec, deadline, min(420., max(24., 1.55 * estimate)), config,
+                               estimate=estimate)
+            diverse += 1
+            attempts += 1
+            if report and report["complete"]:
+                completed += 1
+                failures = 0
+                estimates[model] = max(2., report.get("elapsed_seconds", report["fit_time"]), .75 * estimates[model])
+            else:
+                failures += 1
+                if failures >= 2:
+                    break
+            if checkpoint and time.monotonic() - last_checkpoint >= _CHECKPOINT_INTERVAL:
+                checkpoint()
+                last_checkpoint = time.monotonic()
+    for model in estimates:
+        retired.setdefault(model, reason)
+    return {"reason": reason, "families": retired, "attempts": attempts, "completed": completed,
+            "extended_attempts": attempts, "extended_completed": completed, "consecutive_without_gain": stale,
+            "diverse_members": diverse}
+
+
+def search_remaining_budget(directory, spec, deadline, baseline, winner, tested, *, blend_estimate=90.,
+                            checkpoint=None):
+    """Run a finite candidate queue before the deadline reserved for final publication."""
+    fit_deadline = deadline - max(_FINAL_RESERVE, 1.3 * blend_estimate + 30.)
+    estimate = max(2., baseline.get("elapsed_seconds", baseline["fit_time"]))
+    models = spec.get("available_backends", _BACKENDS)
+    estimates = dict.fromkeys(models, estimate)
+    return _extended_search(directory, spec, fit_deadline, winner, tested, estimates, {}, checkpoint=checkpoint)
+
+
+def research(task_path, directory, deadline):
+    from pipeline import experiment_history, write_fallback
+    from postgres_loader import prepare_postgres
+    from leak_audit import AuditBudget, audit_log, restricted_inputs
+    from training import backend_available
+
+    search_enabled = deadline - time.monotonic() > _FINAL_RESERVE + 45.
+    fit_deadline = deadline - _FINAL_RESERVE if search_enabled else deadline
+    task = task_path.read_text(encoding="utf-8-sig")
+    mailbox = directory / "research"
+    model = ResearchModel(mailbox if mailbox.is_dir() else None)
+    spec = None
+    using_postgres = bool(os.environ.get("PGDATABASE"))
+    replay = AuditBudget()
+    pg_started = time.monotonic()
+    join_started = None
+
+    def core_ready():
+        nonlocal spec, join_started
+        if using_postgres:
+            log_phase("pg_load", pg_started, reason="core_tables_loaded")
+        safety_started = time.monotonic()
+        def publish(guess):
+            nonlocal spec
+            problems = write_fallback(directory, guess | {"audit_required": True})
+            if problems:
+                raise ValueError(problems)
+            spec = guess
+        resolved = resolve_task(directory, task, model, fit_deadline, early=publish)
+        if resolved != spec:
+            try:
+                publish(resolved)
+            except Exception:
+                # The schema fallback stays published; a failed prior must not stop model training.
+                log_error()
+                spec = resolved
+        import csv
+        with (directory / "test.csv").open(encoding="utf-8-sig", newline="") as stream:
+            fields = next(csv.reader(stream))
+        blocked = restricted_inputs(task, fields)
+        backend_status = {}
+        backends = [backend for backend in (*_BACKENDS, *_LEVEL1)
+                    if backend_available(backend, diagnostics=backend_status)]
+        log("BACKENDS " + " ".join(f"{name}={status}" for name, status in backend_status.items()))
+        spec = spec | {"audit_required": True, "excluded_features": list(blocked), "available_backends": backends}
+        for name, why in blocked.items():
+            audit_log("excluded", "task.md", feature=name, reason=why)
+        log_phase("safety_prior", safety_started, reason="prior_published")
+        log(f"Task: {spec}")
+        join_started = time.monotonic()
+
+    if using_postgres:
+        try:
+            prepare_postgres(task_path, directory, deadline=fit_deadline, on_core_ready=core_ready, log=log, replay=replay)
+        except Exception:
+            if spec is None or join_started is None or not (directory / "train.csv").is_file():
+                raise
+            log_error()
+            log("PG_ENRICH status=failed reason=exception action=continue_with_core_tables")
+        finally:
+            if join_started is not None:
+                log_phase("join", join_started, budget=round(max(0., fit_deadline - join_started)*.4, 3),
+                          reason="join_plan_finished", leak_audit_seconds=replay.elapsed)
+    else:
+        # Local qualifier datasets also use this entry point.
+        from data_tools import _read_files
+        folder = _read_files(task_path.parent)[0]
+        for name in ("train.csv", "test.csv", "sample_submission.csv", "data_dictionary.csv"):
+            if (folder / name).is_file():
+                shutil.copyfile(folder / name, directory / name)
+        core_ready()
+
+    import csv
+    with (directory / "test.csv").open(encoding="utf-8-sig", newline="") as stream:
+        columns = next(csv.reader(stream))
+    quick = min(300., max(15., (fit_deadline - time.monotonic()) * .12))
+    safety_started = time.monotonic()
+    baseline = None
+    baseline_trial = {}
+    failed_trial = None
+    tried = set()
+    for backend in spec["available_backends"]:
+        baseline_trial = {"model": backend}
+        tried.add(backend)
+        baseline = run_trial(directory, spec, fit_deadline, quick, baseline_trial)
+        if baseline:
+            baseline["backend"] = backend
+            break
+        failed_trial = {"config": baseline_trial, "status": "baseline failed"}
+    if baseline and baseline.get("complete"):
+        # The search refines one backend family: choose it on this task's own folds rather than
+        # by a fixed order (CatBoost clearly beats LightGBM on some tables and vice versa).
+        family_budget = .25 * max(0., fit_deadline - safety_started)
+        for alternative in ("lightgbm", "catboost", "xgboost"):
+            if alternative in tried or alternative not in spec["available_backends"]:
+                continue
+            tried.add(alternative)
+            spent = time.monotonic() - safety_started
+            estimate = max(2., min(quick, 1.5 * baseline.get("elapsed_seconds", baseline["fit_time"])))
+            if spent + estimate > family_budget or not trial_fits(estimate, fit_deadline):
+                continue
+            report = run_trial(directory, spec, fit_deadline, quick, {"model": alternative}, estimate=estimate)
+            if (not (report and report.get("complete")) or "score" not in report or "score" not in baseline
+                    or report.get("fold_signature") != baseline.get("fold_signature")):
+                continue
+            better = (report["score"] > baseline["score"] if report.get("greater_is_better", True)
+                      else report["score"] < baseline["score"])
+            log(f"BASELINE_FAMILY {alternative}={report['score']:.6f} {baseline['backend']}={baseline['score']:.6f} "
+                f"switch={better}")
+            if better:
+                previous = {"config": baseline_trial, "scores": baseline["fold_scores"]}
+                failed_trial = failed_trial or previous
+                baseline, baseline_trial = report | {"backend": alternative}, {"model": alternative}
+    log_phase("safety_model", safety_started, budget=quick * (2 if failed_trial else 1),
+              reason="model_completed" if baseline else "no_completed_model")
+    blend_estimate = min(90., quick)
+    last_checkpoint = safety_started
+
+    def checkpoint():
+        nonlocal blend_estimate, last_checkpoint
+        history = experiment_history(directory)
+        if sum(bool(h.get("preds_file")) and h.get("quality_flags_pass") is not False
+               for h in history if h.get("recipe") != "ensemble") < 2:
+            return
+        started = time.monotonic()
+        blend = run_trial(directory, spec, fit_deadline, 120., recipe="ensemble", estimate=blend_estimate)
+        last_checkpoint = time.monotonic()
+        if blend:
+            blend_estimate = max(2., blend["elapsed_seconds"])
+        log_phase("ensemble", started, budget=120., reason="blend_evaluated" if blend else "no_result",
+                  checkpoint=True, saved=bool(blend and blend["saved"]))
+
+    variant_started = time.monotonic()
+    variants = choose_variant(spec, baseline, include_losses=False)
+    # LLM as the research brain (bounded calls, deterministic fallback): domain features first,
+    # then an ordering of the candidate queue.
+    if baseline and baseline.get("complete") and model.enabled:
+        proposals = propose_features(model, task, spec, directory, fit_deadline)
+        if proposals:
+            position = sum(1 for v in variants[:2] if v.get("child_agg"))
+            variants.insert(position, {"model": baseline["backend"], "llm_features": proposals})
+        variants = plan_queue(model, task, spec, baseline, variants, fit_deadline)
+    losses_scheduled = False
+    certified_features = set()
+    winner = {}
+    trials = [failed_trial] if failed_trial else []
+    tested = ({_trial_key(baseline_trial)} | {_trial_key({"model": name}) for name in tried}) if baseline else set()
+    unusable = 0
+    if baseline:
+        trials.append({"config": baseline_trial, "scores":baseline["fold_scores"]})
+    search_deadline = time.monotonic() + .45 * max(0, fit_deadline-time.monotonic())
+    llm_started = None
+    llm_reason = "search_deadline"
+    variant_trials = llm_trials = 0
+    while time.monotonic() < search_deadline:
+        from_llm = False
+        if not variants and not losses_scheduled:
+            losses_scheduled = True
+            variants = _loss_variants(spec, baseline, certified_features)
+        if variants:
+            config = variants.pop(0)
+        else:
+            if llm_started is None:
+                log_phase("choose_variant", variant_started, budget=round(search_deadline-variant_started, 3),
+                          reason="queue_exhausted", trials=variant_trials)
+                llm_started = time.monotonic()
+            if not model.enabled:
+                llm_reason = "llm_unavailable"
+                break
+            if not model.remaining["hypothesis"]:
+                llm_reason = "request_budget_exhausted"
+                break
+            if not trial_fits(90., search_deadline):
+                llm_reason = "next_request_does_not_fit"
+                break
+            config = hypothesis(model, task, spec, columns, trials, search_deadline)
+            from_llm = True
+            if not config:
+                log("LLM_HYPOTHESIS status=no_valid_config")
+                if model.last_reason == "invalid_json_or_schema":
+                    llm_reason = model.last_reason
+                    break
+                unusable += 1
+                if unusable >= 2:
+                    llm_reason = model.last_reason or "no_valid_tool_configuration"
+                    break
+                continue
+        key = _trial_key(config)
+        if key in tested:
+            if from_llm:
+                log("LLM_HYPOTHESIS status=duplicate")
+            continue
+        tested.add(key)
+        estimate = max(2., baseline.get("elapsed_seconds", baseline["fit_time"]) if baseline else quick)
+        if not trial_fits(estimate, search_deadline):
+            if from_llm:
+                log("LLM_HYPOTHESIS status=insufficient_time")
+                llm_reason = "next_trial_does_not_fit"
+            break
+        trial_budget = min(quick, 90.) if config.get("model") in _LEVEL1 else quick
+        report = run_trial(directory, spec, search_deadline, trial_budget, config, estimate=estimate)
+        if from_llm:
+            llm_trials += 1
+            status = ("completed" if report and report["complete"] else "incomplete")
+            log(f"LLM_HYPOTHESIS status={status} config={config}")
+            if model.last_tool and report:
+                log(f"LLM_TOOL_EXECUTED name={model.last_tool} status={status}")
+            unusable = 0 if status == "completed" else unusable + 1
+        else:
+            variant_trials += 1
+        if report:
+            if report.get("quality_flags_pass") is True:
+                certified_features.update(key for key in _STAGE_B_FEATURES if config.get(key))
+            trials.append({"config":config,"scores":report["fold_scores"]})
+            if report["saved"]:
+                winner = config
+                # Greedy forward selection: feature groups of an accepted trial are carried into every
+                # later candidate, so improvements accumulate instead of competing one at a time.
+                carried = {key: config[key] for key in _CARRY_FEATURES if config.get(key)}
+                if carried:
+                    variants = [v | {key: value for key, value in carried.items() if key not in v} for v in variants]
+        else:
+            trials.append({"config":config, "status":"skipped or failed"})
+        if search_enabled and time.monotonic() - last_checkpoint >= _CHECKPOINT_INTERVAL:
+            checkpoint()
+        if unusable >= 2:
+            llm_reason = "consecutive_incomplete_trials"
+            break
+    if llm_started is None:
+        log_phase("choose_variant", variant_started, budget=round(search_deadline-variant_started, 3),
+                  reason="search_deadline", trials=variant_trials)
+        llm_started = time.monotonic()
+    log_phase("llm_cycle", llm_started, budget=round(max(0., search_deadline-llm_started), 3),
+              reason=llm_reason, trials=llm_trials)
+
+    # Bound expensive searches so that completed candidates are published during the run.
+    lead = {"lead_model": "catboost"} if baseline and baseline.get("backend") == "catboost" else {}
+    candidates = [{k:v for k,v in winner.items() if k not in ("model",)} | lead, {"auto_features":True} | lead]
+    for index, candidate in enumerate(candidates):
+        phase = "baseline_auto_train" if index == 0 else "final_auto_train"
+        started = time.monotonic()
+        if candidate in candidates[:index]:
+            log_phase(phase, started, budget=0., reason="duplicate_configuration")
+            continue
+        remaining = fit_deadline-time.monotonic()
+        if remaining < max(15.,1.3*(baseline["fit_time"] if baseline else 5.)):
+            log_phase(phase, started, budget=0., reason="next_trial_does_not_fit")
+            continue
+        auto_budget = min(420., .3 * remaining, max(0., (remaining - 32.) / 1.3))
+        report = run_trial(directory, spec, fit_deadline, auto_budget,
+                           candidate | {"max_seeds": 5 if search_enabled else 3}, "auto")
+        log_phase(phase, started, budget=round(auto_budget, 3),
+                  reason=(report.get("auto_stop") or {}).get("reason", "no_completed_model") if report else "no_completed_model",
+                  queue=(report or {}).get("auto_stop"))
+        if report and report["saved"]:
+            winner = candidate
+    if search_enabled and baseline and baseline["complete"]:
+        checkpoint()
+        started = time.monotonic()
+        search = search_remaining_budget(directory, spec, deadline, baseline, winner, tested,
+                                         blend_estimate=blend_estimate, checkpoint=checkpoint)
+        log_phase("search_remaining_budget", started, budget=round(max(0., deadline-started-_FINAL_RESERVE), 3),
+                  final_reserve_seconds=max(_FINAL_RESERVE, 1.3 * blend_estimate + 30.), **search)
+    else:
+        log_phase("search_remaining_budget", time.monotonic(), budget=0., reason="not_enabled_for_task_or_budget")
+    history = experiment_history(directory)
+    started = time.monotonic()
+    blend_budget = max(0., deadline-started)
+    blend = None
+    if not any(h.get("preds_file") and h.get("quality_flags_pass") is not False
+               for h in history if h.get("recipe") != "ensemble"):
+        blend_reason = "insufficient_completed_members"
+    elif not trial_fits(blend_estimate, deadline):
+        blend_reason = "next_trial_does_not_fit"
+    else:
+        blend = run_trial(directory, spec, deadline, blend_budget, {"refit": True},
+                          recipe="ensemble", estimate=blend_estimate)
+        blend_reason = "blend_evaluated" if blend else "no_result"
+    log_phase("ensemble", started, budget=round(blend_budget, 3),
+              reason=blend_reason, checkpoint=False)
     return spec
 
 
-def choose_variant(task_dir, spec, baseline, deadline):
-    """Compare feature trials on fixed folds, then challenge the winning single model."""
-    from training import compare_results
-
-    if not baseline or not baseline.get("complete"):
-        return None
-    temporal = (baseline.get("split") or {}).get("type") == "time"
-    applicable = baseline.get("feature_candidates") or {}
-    feature_trials = [{flag: True} for flag in ("entity_history", "categorical_ids")
-                      if temporal and applicable.get(flag)]
-    calendar = {"auto_features": True}
-    variants = (feature_trials + [calendar] if spec["task_type"] == "binary"
-                else [calendar] + feature_trials)
-    temporal_mae = temporal and spec["task_type"] == "regression" and spec.get("metric") == "mae"
-    temporal_ap = temporal and spec["task_type"] == "binary" and spec.get("metric") == "pr_auc"
-    if not temporal_mae:
-        variants.append({"params": {"num_leaves": 31, "min_child_samples": 10}}
-                        if temporal else {"target_encoding": True})
-    if temporal_ap:
-        variants.append({"params": {"num_leaves": 15, "min_child_samples": 100, "metric": "average_precision"}})
-
-    def check(config, control):
-        fit_seconds = max(1., float(control["fit_time"]))
-        desired = max(8., 2.5 * fit_seconds + 5.)
-        if config.get("model") == "catboost":
-            desired = max(45., desired)
-        left = deadline - time.monotonic()
-        if left < max(3., 1.15 * fit_seconds):
-            return None
-        report, raw = experiment(task_dir, spec, budget=min(left, desired), config=config, deadline=deadline)
-        if report is None:
-            log(f"Проверка {config} не завершилась: {str(raw)[-500:]}")
-            return None
-        signature = control.get("membership_signature")
-        if (not report["complete"] or report["fold_signature"] != control["fold_signature"]
-                or (signature and signature != report.get("membership_signature"))):
-            log(f"Проверка {config}: нет сопоставимой полной валидации")
-            return None
-        comparison = compare_results(control, report)
-        log(f"Проверка {config}: {report['score']} против {control['score']}, принят: {comparison['accept']}")
-        return report if comparison["accept"] else None
-
-    accepted = [(config, report) for config in variants if (report := check(config, baseline))]
-    accepted.sort(key=lambda item: item[1]["score"], reverse=baseline["greater_is_better"])
-    winner, incumbent = accepted[0] if accepted else ({}, baseline)
-    if len(accepted) >= 2:
-        combined = winner | accepted[1][0]
-        if report := check(combined, incumbent):
-            winner, incumbent = combined, report
-
-    # Change one aspect of the best feature recipe and compare against that very model.
-    if temporal_mae or temporal_ap:
-        overrides = ({"min_child_samples": 100, "lambda_l2": 3.0} if temporal_mae
-                     else {"metric": "average_precision"})
-        candidate = winner | {"params": (winner.get("params") or {}) | overrides}
-        if report := check(candidate, incumbent):
-            winner, incumbent = candidate, report
-    if temporal_mae:
-        # MAE on these folds can favor CatBoost with the same calendar features.
-        candidate = {k: v for k, v in winner.items() if k != "params"}
-        candidate |= {"auto_features": True, "model": "catboost"}
-        if check(candidate, incumbent):
-            winner = candidate
-    return winner or None
-
-
-def run_agent(task_path, *, deadline=None):
-    if CLI_DEADLINE is not None:
-        return _run_with_stats(task_path, deadline)
-    with publication_run():
-        return _run_with_stats(task_path, deadline)
-
-
-def _run_with_stats(task_path, deadline):
+def main():
+    deadline = pop_worker_deadline()
+    task = Path(sys.argv[1] if len(sys.argv) > 1 else "task.md").absolute()
+    if deadline is not None:
+        receipt_directory.set(sys.argv[3])
+        run_agent(task, Path(sys.argv[2]), deadline)
+        return 0
     limit = time_limit(os.environ.get("TYRELL_TIME_LIMIT", 7200))
-    hard_deadline = deadline if deadline is not None else time.monotonic() + limit
-    # Absolute across imports, PostgreSQL, every experiment and final CSV verification.
-    deadline = hard_deadline - (limit - training_seconds(limit))
-    path = os.environ.get("TYRELL_RUNTIME_STATS")
-    if not path:
-        return _run_agent(task_path, deadline)
-    path = Path(path).resolve()
-    state = {}
-
-    def stats(**fields):
-        state.update(fields)
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
-                                         prefix=".tyrell-runtime-", delete=False) as tmp:
-            json.dump(state, tmp, ensure_ascii=False)
-        try:
-            os.replace(tmp.name, path)
-        finally:
-            Path(tmp.name).unlink(missing_ok=True)
-
-    stats(phase="setup", solution_limit_seconds=limit,
-          remaining_at_setup_seconds=round(max(0, hard_deadline - time.monotonic()), 3),
-          remaining_for_research_seconds=round(max(0, deadline - time.monotonic()), 3))
-    try:
-        _run_agent(task_path, deadline, stats)
-    except Exception as exc:
-        receipt = published_result(Path(task_path).absolute().parent / "submission.csv")
-        stats(phase="failed", failed_phase=state["phase"], error_type=type(exc).__name__,
-              submission_state=receipt["state"] if receipt else TEMPLATE_ONLY)
-        raise
-    stats(phase="complete")
-
-
-def _run_agent(task_path, deadline, stats=None):
-    from postgres_loader import PG_ENV, PG_CONNECTION_ENV, prepare_postgres
-
-    # Keep the runner's task directory when task.md is a symlink.
-    task_path = Path(task_path).absolute()
-    task = task_path.read_text(encoding="utf-8-sig")
-    HARD_DEADLINE[0] = deadline
-    LLM_USAGE.update(calls=0, prompt=0, completion=0)
-    use_pg = all(os.environ.get(key) for key in PG_CONNECTION_ENV)
-    if not use_pg and any(os.environ.get(key) for key in PG_ENV):
-        raise ValueError("Для PostgreSQL нужны PGHOST, PGPORT, PGUSER и PGDATABASE.")
-
-    with ExitStack() as stack:
-        task_dir = task_path.parent
-        if use_pg:
-            task_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="tyrell-pg-")))
-        previous_output = os.environ.get("TYRELL_OUTPUT_DIR")
-        os.environ["TYRELL_OUTPUT_DIR"] = str(task_path.parent)
-        if previous_output is None:
-            stack.callback(os.environ.pop, "TYRELL_OUTPUT_DIR", None)
-        else:
-            stack.callback(os.environ.__setitem__, "TYRELL_OUTPUT_DIR", previous_output)
-
-        client = None
-        pair_arm = os.environ.get("TYRELL_PAIR_ARM")
-        qwen_ready = MAX_LLM_CALLS > 0 and all(os.environ.get(name, "").strip() for name in
-                                                ("OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL"))
-        native = not pair_arm and (qwen_ready or os.environ.get("TYRELL_QWEN_TOOLS") == "1")
-        tool_state = diagnostic_usage() if native else None
-
-        def notify():
-            if tool_state is not None and stats:
-                stats(qwen_tool_run=tool_state)
-
-        notify()
-        if pair_arm != "automl" and qwen_ready:
+    shutdown = shutdown_reserve(limit)
+    work_seconds = min(6500. - shutdown, limit - min(420., limit * 420 / 7200))
+    deadline = PROCESS_STARTED + work_seconds
+    with publication_run() as proofs, tempfile.TemporaryDirectory(prefix="tyrell-data-") as directory:
+        cmd = worker_command(Path(__file__).resolve(), deadline, [str(task), directory, proofs])
+        stop = threading.Event()
+        llm = ResearchModel()
+        broker = None
+        if llm.enabled:
+            mailbox = Path(directory) / "research"
+            mailbox.mkdir()
+            broker = threading.Thread(target=serve_research_model, args=(mailbox, stop, llm), daemon=True)
+            broker.start()
+        env = {k:v for k,v in os.environ.items() if not k.upper().startswith("OPENAI_")}
+        if env.get("TYRELL_OOF_DIR"):
+            archive = Path(env["TYRELL_OOF_DIR"]).resolve()
             try:
-                with quiet_api_logs():
-                    from openai import DefaultHttpxClient, OpenAI
-                    transport = stack.enter_context(DefaultHttpxClient(follow_redirects=False))
-                    client = stack.enter_context(OpenAI(api_key=os.environ["OPENAI_API_KEY"],
-                                                        base_url=os.environ["OPENAI_BASE_URL"],
-                                                        max_retries=0, http_client=transport))
+                archive.mkdir(parents=True, exist_ok=True)
+                env["TYRELL_OOF_RUN_DIR"] = tempfile.mkdtemp(prefix=task.stem + "-", dir=archive)
+                log(f"OOF_ARCHIVE {env['TYRELL_OOF_RUN_DIR']}")
+            except OSError as error:
+                log(f"OOF_ARCHIVE unavailable: {error}")
+        try:
+            code = supervised_exit(cmd, deadline + shutdown, env=env)
+        finally:
+            stop.set()
+            if broker:
+                broker.join(timeout=1.)
+            llm.report_usage()
+        output = task.parent / "submission.csv"
+        receipt = None
+        try:
+            receipt = published_result(output)
+            from pipeline import schema_fallback, verify_template_output
+            from postgres_loader import _local_sample
+            task_text = task.read_text(encoding="utf-8-sig")
+            sample = _local_sample(task, task_text) or Path(directory) / "sample_submission.csv"
+            if sample.is_file():
+                if not receipt:
+                    schema_fallback(sample, task_text, output)
+                    receipt = published_result(output)
+                try:
+                    verify_template_output(sample, task_text, output)
+                except Exception:
+                    log_error()
+        except Exception:
+            log_error()
+            try:
+                receipt = receipt or published_result(output)
             except Exception:
-                log("LLM client unavailable, using local models.")
-                if tool_state is not None:
-                    tool_state["status"] = "client_init_failed"
-                    notify()
-        else:
-            log("Автономный режим, без запросов к языковой модели.")
-
-        spec = None
-
-        def save_early_submission():
-            nonlocal spec
-            try:
-                guess = guess_task_spec(task_dir, task)
-            except ValueError:
-                if pair_arm or client is None:
-                    raise
-                guess = ({"target_column": None, "id_columns": [], "task_type": None,
-                          "metric": None, "probabilities": False}, False)
-            spec_client = None if pair_arm else client
-            published = None
-            if spec_client is not None and not guess[1] and guess[0].get("target_column"):
-                # Publish the usable local interpretation before waiting for clarification.
-                if not write_fallback(task_dir, guess[0]):
-                    published = guess[0]
-            summary = inspect_data(task_dir) if spec_client is not None and not guess[1] else {}
-            candidate = resolve_spec(spec_client, task, summary, guess, deadline, tool_state, notify)
-            if candidate != published:
-                problems = write_fallback(task_dir, candidate)
-                if problems:
-                    raise ValueError("Некорректный страховочный ответ: " + ", ".join(problems))
-            spec = candidate
-            log(f"Страховочный submission.csv готов. task_spec: {spec}")
-
-        if use_pg:
-            pg_start = time.monotonic()
-            if stats:
-                stats(phase="postgres_connect")
-            try:
-                prepare_postgres(task_path, task_dir, deadline=deadline, log=log,
-                                 on_core_ready=save_early_submission, on_stats=stats)
-            except (RuntimeError, TimeoutError) as error:
-                if spec is None:
-                    raise
-                log(f"Подготовка дополнительных данных прервана: {error}")
-            finally:
-                if stats:
-                    stats(postgres_wall_seconds=round(time.monotonic() - pg_start, 3))
-        else:
-            save_early_submission()
-
-        history_path = task_dir / ".tyrell_experiments.json"
-        history_path.write_text("[]", encoding="utf-8")
-        summary = {}
-        if stats:
-            stats(phase="research")
-        research_start = time.monotonic()
+                log_error()
+        if not receipt:
+            log("No validated predictions published by this run")
+            return code or 1
         try:
-            if tool_state is None:
-                research(task_dir, spec, task, summary, client, deadline)
-            else:
-                research(task_dir, spec, task, summary, client, deadline, tool_state=tool_state, notify=notify)
-        except Exception as error:
-            if tool_state is not None:
-                tool_state["status"] = "research_failed"
-                notify()
-                log(f"Цикл экспериментов прерван: {type(error).__name__}")
-            else:
-                log(f"Цикл экспериментов прерван: {type(error).__name__}: {error}")
-        finally:
-            if stats:
-                stats(phase="validate_csv", research_seconds=round(time.monotonic() - research_start, 3))
-        check_result(task_dir, spec)
-        receipt = published_result(task_path.parent / "submission.csv")
-        if receipt is None:
-            raise RuntimeError(f"{TEMPLATE_ONLY}: this run has no verified train-derived submission")
-        checkpoint_history(task_dir)
-        if stats:
-            stats(submission_state=receipt["state"])
-        score = receipt["score"]
-        result = f"{spec['metric']}={score:.6g}" if score is not None else "страховочный прогноз"
-        print(f"Готово: submission.csv проверен, {result}. {receipt['state']}", flush=True)
+            _log_winner(directory, receipt)
+        except Exception:
+            log_error()
+        print(f"SUBMISSION_STATE={receipt['state']} score={receipt.get('score')}", flush=True)
+        log_phase("total", PROCESS_STARTED, budget=round(work_seconds+shutdown, 3),
+                  reason=receipt["state"], platform_limit=limit)
+        return 0
 
 
-def research(task_dir, spec, task, summary, client, deadline, *, tool_state=None, notify=lambda: None):
-    paired = bool(os.environ.get("TYRELL_PAIR_ARM"))
-    scale = TOTAL_SECONDS
-    if paired and "TYRELL_PAIR_SECONDS" in os.environ:
-        scale = training_seconds(os.environ["TYRELL_PAIR_SECONDS"])
-    compact = scale <= training_seconds(600)
-    if client is not None and not paired and tool_state is None:
-        tool_state = diagnostic_usage()
-    search_seconds = 0.25 * scale
-    final_reserve = min(30., 0.06 * scale) if compact else FINAL_SHARE * scale
-    common_deadline = deadline - final_reserve - search_seconds
-    initial_share = 0.12 if compact else SAFETY_SHARE
-    safety = None
-    backends = ("lightgbm", "xgboost", "catboost")
-    for index, backend in enumerate(backends):
-        now = time.monotonic()
-        # A stalled native library must leave time for a different backend in a fresh process.
-        remaining = deadline - final_reserve - now
-        attempt_deadline = now + remaining / (len(backends) - index)
-        if index == 0:
-            attempt_deadline = min(attempt_deadline, common_deadline)
-        budget = min(initial_share * scale, attempt_deadline - now)
-        if budget < 1:
-            continue
-        config = None if index == 0 else {"model": backend}
-        try:
-            report, raw = experiment(task_dir, spec, budget=budget, config=config, deadline=attempt_deadline)
-        except (OSError, ValueError, RuntimeError) as error:
-            report, raw = None, str(error)
-        if report and report.get("saved"):
-            if index == 0:
-                safety = report  # choose_variant compares LightGBM feature variants with this control.
-            else:
-                log(f"Резервная модель {backend} сохранила прогноз.")
-            break
-        log(f"Модель {backend} не сохранила прогноз: {str(raw)[-2000:]}")
-
-    if not compact:
-        budget = min(AUTO_SHARE * scale, common_deadline - time.monotonic())
-        if budget > 15:
-            report, raw = experiment(task_dir, spec, budget=budget, recipe="auto", deadline=common_deadline)
-            log(f"Базовый auto_train: {report['score'] if report else str(raw)[-500:]}")
-
-    estimated = max(3., float((safety or {}).get("fit_time") or 3.))
-    # Preserve enough time for the two backends and an ensemble after single-model trials.
-    auto_reserve = min(0.2 * scale, max(12., 3 * estimated))
-    winner = choose_variant(task_dir, spec, safety, common_deadline - auto_reserve)
-    if os.environ.get("TYRELL_DIAGNOSTIC_ABLATIONS") == "1":
-        from diagnostic_ablation import run_ablations
-        ablation_deadline = min(common_deadline - auto_reserve, time.monotonic() + 0.18 * scale)
-
-        def ablation_experiment(*args, **kwargs):
-            return experiment(*args, **kwargs, deadline=ablation_deadline)
-
-        run_ablations(task_dir, spec, safety, ablation_deadline, ablation_experiment)
-
-    budget = common_deadline - time.monotonic()
-    config = {"max_seeds": 1} | (winner or {}) if compact else winner
-    if not compact:
-        budget = min(budget, AUTO_SHARE * scale)
-    if config and budget > 15:
-        report, raw = experiment(task_dir, spec, budget=budget, recipe="auto", config=config, deadline=common_deadline)
-        log(f"auto_train с {config}: {report['score'] if report else str(raw)[-500:]}")
-
-    if tool_state is not None:
-        search_deadline = min(deadline - final_reserve, time.monotonic() + search_seconds)
-        if client is None:
-            if tool_state["status"] == "waiting":
-                tool_state["status"] = "qwen_unavailable"
-            notify()
-        else:
-            run_llm_loop(client, task, summary, spec, task_dir, search_deadline, tool_state=tool_state, notify=notify)
-    else:
-        from paired_research import run_paired_search
-        search_deadline = min(deadline - final_reserve, time.monotonic() + search_seconds)
-        run_paired_search(task_dir, spec, client, search_deadline, experiment)
-
-    history = checkpoint_history(task_dir)
-    if sum(bool(h.get("preds_file")) for h in history) >= 2:
-        ensemble(task_dir, spec)
-    remaining = deadline - time.monotonic()
-    budget = (remaining - min(180, 0.04 * scale) - min(ENSEMBLE_RESERVE, 0.06 * scale)) / 1.1
-    if not compact and budget > 300:
-        saved = [h for h in history if h["saved"] and h["recipe"] != "ensemble"]
-        best = saved[-1] if saved else None
-        config = {"max_seeds": FINAL_MAX_SEEDS}
-        if best:
-            for key in ("cat_encoding", "params", "model", "entity_history", "categorical_ids"):
-                if key in best["config"]:
-                    config[key] = best["config"][key]
-            config["auto_features"] = bool(best.get("auto_features"))
-            config["target_encoding"] = best.get("target_encoding") or False
-        report, raw = experiment(task_dir, spec, budget=budget, recipe="auto", config=config,
-                                 feature_code=best and best.get("feature_code"))
-        log(f"Финальный auto_train: {report['score'] if report else str(raw)[-500:]}")
-        if report:
-            ensemble(task_dir, spec)
-
-    # Preserve the agreed search budgets in paired AutoML/Qwen comparisons.
-    if not paired:
-        search_remaining_budget(task_dir, spec, deadline)
-
-
-def search_remaining_budget(task_dir, spec, deadline):
-    """Spend the remaining wall time on independent batches on the original folds."""
-    history = checkpoint_history(task_dir)
-    controls = [h for h in history if h["complete"] and h["recipe"] in ("single", "auto")
-                and not h.get("diagnostic_group") and not h.get("problems")]
-    accepted = [h for h in controls if h["saved"]]
-    if not accepted:
-        return
-    anchor = accepted[-1]
-    # Reuse the accepted features. Each backend owns its parameter distribution.
-    features = {k: anchor["config"][k] for k in ("cat_encoding", "categorical_ids", "entity_history")
-                if k in anchor["config"]}
-    features.update(auto_features=bool(anchor.get("auto_features")),
-                    target_encoding=anchor.get("target_encoding") or False, refit_full=True)
-
-    families = ["lightgbm", "xgboost", "catboost"]
-    # Keep the number of outer-fold comparisons small even on a fast, small dataset.
-    batch_window = max(12., (deadline - time.monotonic()) / 16)
-    measured = {h["config"].get("model", "lightgbm"): h["fit_time"] for h in controls if h["recipe"] == "single"}
-    typical = measured.get("lightgbm", 3.)
-    overhead, blend_seconds = 3., 8.
-    batches, pending = 0, 0
-    while families:
-        remaining = deadline - time.monotonic() - blend_seconds
-        if remaining < max(8., 2 * overhead + 3.):
-            break
-        model = families.pop(0)
-        started = time.monotonic()
-        window = max(batch_window, 2.5 * measured.get(model, typical) + overhead)
-        budget = min(window, remaining - overhead)
-        cfg = features | {"model": model, "seed": 10007 + batches * 100003}
-        report, error = experiment(task_dir, spec, budget=budget, config=cfg, recipe="bag",
-                                   feature_code=anchor.get("feature_code"), deadline=deadline - blend_seconds)
-        batches += 1
-        if not report or not report["complete"]:
-            reason = (error or {}).get("error") or (error or {}).get("stderr", "")[-300:]
-            log(f"Дополнительный поиск: {model}, нет полного результата. {reason}")
-            continue
-        overhead = max(3., time.monotonic() - started - report["fit_time"] + 2.)
-        families.append(model)
-        pending += 1
-        count = (report.get("members") or {}).get("count", 0)
-        log(f"Дополнительный поиск: {model}, полных моделей {count}, "
-            f"{spec['metric']}={report['score']:.6g}, сохранён={report.get('saved', False)}")
-        if pending >= 3:
-            started = time.monotonic()
-            ensemble(task_dir, spec, deadline=min(deadline, started + 2 * blend_seconds))
-            blend_seconds = min(ENSEMBLE_RESERVE, max(4., 1.5 * (time.monotonic() - started) + 2.))
-            pending = 0
-
-    if pending:
-        ensemble(task_dir, spec, deadline=deadline)
-    if batches:
-        log(f"Дополнительный поиск завершён: серий {batches}, до рабочего дедлайна "
-            f"{max(0., deadline - time.monotonic()):.1f} с.")
-
-
-def run_llm_loop(client, task, summary, spec, task_dir, deadline, *, tool_state=None, notify=lambda: None):
-    from paired_research import _PARAMETERS
-
-    state = tool_state if tool_state is not None else diagnostic_usage()
-
-    history = json.loads((task_dir / ".tyrell_experiments.json").read_text(encoding="utf-8"))
-    previous = [{"recipe": h["recipe"], "model": h.get("config", {}).get("model"),
-                 "auto_features": bool(h.get("auto_features")), "score": h["score"],
-                 "fold_scores": h.get("fold_scores")} for h in history[-8:] if h.get("complete")]
-    messages = [
-        {"role": "system", "content": "Propose a testable ML hypothesis and call run_experiment with its configuration. "
-                                     "Choose one supported model and its numeric parameters per request. "
-                                     "Use the previous evaluation to propose a different experiment."},
-        {"role": "user", "content": json.dumps({"task_type": spec["task_type"], "metric": spec["metric"],
-                                    "validation": previous, "allowed_params": _PARAMETERS}, allow_nan=False)},
-    ]
-    state["status"] = "running"
-    notify()
-    while state["attempted_calls"] < min(2, MAX_LLM_CALLS) and deadline - time.monotonic() >= 12:
-        response = ask_llm(client, messages, deadline, state, notify, tools=[diagnostic_tool()])
-        if response is None:
-            continue
-        calls = response.choices[0].message.tool_calls if response.choices else None
-        state["tool_calls"] += len(calls or ())
-        if not calls:
-            if state["completed_experiments"]:
-                break
-            state["last_error"] = "text_only"
-            messages.append({"role": "user", "content": "Use the run_experiment function to test your hypothesis."})
-            notify()
-            continue
-        try:
-            if len(calls) != 1 or not isinstance(calls[0].id, str) or not calls[0].id:
-                raise ValueError("invalid_tool_call")
-            call = calls[0]
-            args, trial = diagnostic_experiment(call, task_dir, spec, deadline, state)
-        except (ValueError, TypeError, KeyError, AttributeError, OSError):
-            state["last_error"] = "invalid_or_failed_tool_call"
-            messages.append({"role": "user", "content": "Use exactly one supported run_experiment call and valid arguments."})
-            notify()
-            continue
-        if trial["complete"]:
-            state.pop("last_error", None)
-        else:
-            state["last_error"] = trial["error"]
-        function = {"name": "run_experiment", "arguments": json.dumps(args, allow_nan=False)}
-        assistant = {"role": "assistant", "content": None,
-                     "tool_calls": [{"id": call.id, "type": "function", "function": function}]}
-        # Echo provider-supplied tool-turn metadata only within this conversation.
-        reasoning = getattr(response.choices[0].message, "reasoning_content", None)
-        if isinstance(reasoning, str) and reasoning:
-            assistant["reasoning_content"] = reasoning
-        messages.extend([
-            assistant,
-            {"role": "tool", "tool_call_id": call.id, "content": json.dumps(trial, allow_nan=False)},
-        ])
-        notify()
-    if state["completed_experiments"]:
-        state["status"] = "partial" if state.get("last_error") else "ok"
-    else:
-        state["status"] = state.get("last_error", "no_completed_experiment")
-    notify()
+def _log_winner(directory, receipt):
+    from pipeline import experiment_history
+    if receipt["state"] == "MODEL_SUCCESS":
+        saved = [item for item in experiment_history(directory) if item["saved"]]
+        if saved:
+            winner = saved[-1]
+            if winner["metric"] == "pr_auc":
+                log(f"AP_WINNER recipe={winner['recipe']} config={winner['config']}")
+            for score, baseline in zip(winner["fold_scores"], winner.get("fold_baselines", [])):
+                better = score > baseline["score"] if winner["greater_is_better"] else score < baseline["score"]
+                constant = baseline["constant"]
+                constant = f"{constant:.6f}" if isinstance(constant, (int, float)) else json.dumps(constant, separators=(",", ":"))
+                log(f"CV_AUDIT metric={winner['metric']} fold={baseline['fold']} model={score:.6f} "
+                    f"baseline={baseline['score']:.6f} constant={constant} "
+                    f"train_rows={baseline['train_rows']} validation_rows={baseline['validation_rows']} "
+                    f"model_beats_baseline={better}")
 
 
 if __name__ == "__main__":
-    run_agent(Path(sys.argv[1] if len(sys.argv) > 1 else "task.md"), deadline=CLI_DEADLINE)
+    sys.exit(main())
